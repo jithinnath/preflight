@@ -1,0 +1,50 @@
+VO
+
+Functional Requirements 
+-----------------------
+1. Requirement summary and assumptions
+2. Missing info & clarifications
+3. Propose impl steps
+4. AC
+5. Edgecases and test scenarios
+
+Outof scope for v0
+------------------
+1. Repo integration
+2. Tool calling
+3. MCP
+4. A2A
+
+Folder structure
+----------------
+preflight/
+├── infrastructure/
+│   └── litellm/
+│       └── config.yaml
+├── notebooks/
+│   └── 01_llm_basics.ipynb
+├── src/
+│   └── preflight/
+│       ├── __init__.py
+│       ├── main.py
+│       ├── llm.py
+│       ├── models.py
+│       ├── prompts.py
+│       └── analyzer.py
+├── tests/
+├── .env
+├── .env.example
+├── .gitignore
+├── pyproject.toml
+├── uv.lock
+└── README.md
+
+Responsibility
+--------------
+main - entry point
+llm.py - to model gateway
+models.py - input output contracts
+prompts.py - prompts
+analyzer.py - requirement analysis business logic
+
+
