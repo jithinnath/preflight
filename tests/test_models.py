@@ -30,7 +30,7 @@ def test_analysis_forbids_extra_fields_in_json_and_schema(analysis_payload):
     with pytest.raises(ValidationError) as exc:
         RequirementAnalysis.model_validate_json(json.dumps(analysis_payload))
 
-    error, = exc.value.errors()
+    (error,) = exc.value.errors()
     assert error["loc"] == ("unexpected",)
     assert error["type"] == "extra_forbidden"
     assert RequirementAnalysis.model_json_schema()["additionalProperties"] is False

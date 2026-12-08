@@ -13,3 +13,4 @@ wheels/
 .env.*
 !.env.example
 .ipynb_checkpoints/
+.coverage

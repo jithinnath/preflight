@@ -1,6 +1,6 @@
 VO
 
-Functional Requirements 
+Functional Requirements
 -----------------------
 1. Requirement summary and assumptions
 2. Missing info & clarifications
@@ -46,5 +46,3 @@ llm.py - to model gateway
 models.py - input output contracts
 prompts.py - prompts
 analyzer.py - requirement analysis business logic
-
-

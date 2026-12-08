@@ -1,5 +1,7 @@
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from preflight.agent.models import AgentStatus
+
 
 class Requirement(BaseModel):
     description: str
@@ -22,3 +24,9 @@ class RequirementAnalysis(BaseModel):
     acceptance_criteria: list[str]
     edge_cases: list[str]
     test_scenarios: list[str]
+
+
+class AnalysisResult(BaseModel):
+    investigation_status: AgentStatus
+    investigation_iterations: int
+    analysis: RequirementAnalysis

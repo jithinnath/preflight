@@ -1,29 +1,34 @@
+from openai.types.chat import ChatCompletionMessageParam
+
+from preflight.agent.runner import AgentRunner
 from preflight.llm import LLMClient
-from preflight.models import Requirement, RequirementAnalysis
-from preflight.prompts import REQUIREMENT_ANALYSIS_PROMPT
+from preflight.models import AnalysisResult, Requirement, RequirementAnalysis
+from preflight.prompts import FINALIZATION_PROMPT, INVESTIGATION_PROMPT
 
 
 class RequirementAnalyzer:
-
-    def __init__(self, llm: LLMClient):
+    def __init__(self, llm: LLMClient, agent: AgentRunner) -> None:
         self.llm = llm
+        self.agent = agent
 
-    def analyze(
-        self, requirement: Requirement
-    ) -> RequirementAnalysis:
-
-        messages = [
-            {
-                "role": "system",
-                "content": REQUIREMENT_ANALYSIS_PROMPT
-            },
+    def analyze(self, requirement: Requirement) -> AnalysisResult:
+        investigation = self.agent.run(
+            [
+                {"role": "system", "content": INVESTIGATION_PROMPT},
+                {"role": "user", "content": requirement.description},
+            ]
+        )
+        messages: list[ChatCompletionMessageParam] = [
+            *investigation.messages,
             {
                 "role": "user",
-                "content": requirement.description
-            }
+                "content": (
+                    f"Investigation status: {investigation.status.value}\n\n{FINALIZATION_PROMPT}"
+                ),
+            },
         ]
-
-        return self.llm.generate(
-            messages,
-            RequirementAnalysis
+        return AnalysisResult(
+            investigation_status=investigation.status,
+            investigation_iterations=investigation.iterations,
+            analysis=self.llm.generate(messages, RequirementAnalysis),
         )

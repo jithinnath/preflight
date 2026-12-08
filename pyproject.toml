@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "openai>=3.65.0",
+    "pathspec>=1.0,<2",
     "pydantic>=2.14.4",
     "python-dotenv>=1.2.4",
 ]
@@ -19,7 +20,44 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
+    "bandit>=1.9.4",
     "ipykernel>=7.4.0",
     "jupyterlab>=4.6.7",
+    "pip-audit>=2.10.1",
+    "pre-commit>=4.7.0",
+    "pyright>=1.1.414",
     "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.6",
 ]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = ["notebooks"]
+force-exclude = true
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "C4", "RUF"]
+
+[tool.pyright]
+include = ["src/preflight", "tests"]
+strict = ["src/preflight"]
+typeCheckingMode = "standard"
+pythonVersion = "3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-config --strict-markers"
+
+[tool.coverage.run]
+branch = true
+source = ["preflight"]
+
+[tool.coverage.report]
+fail_under = 80
+precision = 2
+show_missing = true
+
+[tool.bandit]
+exclude_dirs = ["tests", "notebooks"]
