@@ -3,7 +3,7 @@ from collections.abc import Sequence
 from typing import Literal, TypedDict, TypeGuard, Unpack
 from urllib.parse import urlsplit
 
-from openai import APIError, OpenAI
+from openai import APIError, AsyncOpenAI
 from openai.types.chat import (
     ChatCompletionFunctionToolParam,
     ChatCompletionMessage,
@@ -59,14 +59,17 @@ class LLMClient:
         api_key = settings["LITELLM_MASTER_KEY"]
         if not api_key.isascii() or not api_key.isprintable():
             raise LLMError("LITELLM_MASTER_KEY contains invalid characters.")
-        self.client = OpenAI(base_url=base_url, api_key=api_key)
+        self.client = AsyncOpenAI(base_url=base_url, api_key=api_key)
         self.model = settings["LLM_MODEL"]
 
-    def _choice(
+    async def aclose(self) -> None:
+        await self.client.close()
+
+    async def _choice(
         self, messages: Sequence[ChatCompletionMessageParam], **options: Unpack[CompletionOptions]
     ) -> tuple[Literal["stop", "tool_calls"], ChatCompletionMessage]:
         try:
-            response = self.client.chat.completions.create(
+            response = await self.client.chat.completions.create(
                 model=self.model, messages=messages, **options
             )
         except (APIError, ValueError):
@@ -98,10 +101,10 @@ class LLMClient:
             raise LLMError("The model returned an unexpected finish reason.")
         return reason, message
 
-    def generate[Output: BaseModel](
+    async def generate[Output: BaseModel](
         self, messages: Sequence[ChatCompletionMessageParam], output_schema: type[Output]
     ) -> Output:
-        reason, message = self._choice(
+        reason, message = await self._choice(
             messages,
             response_format={
                 "type": "json_schema",
@@ -123,13 +126,13 @@ class LLMClient:
         except ValidationError:
             raise LLMError("The model returned an invalid analysis.") from None
 
-    def complete(
+    async def complete(
         self,
         messages: Sequence[ChatCompletionMessageParam],
         tools: Sequence[ChatCompletionFunctionToolParam] | None = None,
     ) -> ChatCompletionMessage:
         options: CompletionOptions = {"tools": tools, "tool_choice": "auto"} if tools else {}
-        reason, message = self._choice(messages, **options)
+        reason, message = await self._choice(messages, **options)
         content: object = getattr(message, "content", None)
         if message.function_call or (content is not None and not isinstance(content, str)):
             raise LLMError("The model returned an invalid assistant message.")

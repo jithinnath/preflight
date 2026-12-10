@@ -1,6 +1,6 @@
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from openai import APIConnectionError
@@ -24,7 +24,8 @@ def openai(monkeypatch):
     monkeypatch.setenv("LITELLM_MASTER_KEY", "test-only-key")
     monkeypatch.setenv("LLM_MODEL", "test-model")
     constructor = Mock()
-    monkeypatch.setattr("preflight.llm.OpenAI", constructor)
+    constructor.return_value.chat.completions.create = AsyncMock()
+    monkeypatch.setattr("preflight.llm.AsyncOpenAI", constructor)
     return constructor
 
 
@@ -35,20 +36,21 @@ def completion(content, *, finish_reason="stop", refusal=None, tool_calls=None):
     return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason=finish_reason)])
 
 
-def test_generate_requests_schema_and_parses_response(openai, analysis_payload):
+@pytest.mark.anyio
+async def test_generate_requests_schema_and_parses_response(openai, analysis_payload):
     create = openai.return_value.chat.completions.create
     create.return_value = completion(json.dumps(analysis_payload))
     messages: list[ChatCompletionMessageParam] = [
         {"role": "user", "content": "Analyze password reset."}
     ]
 
-    result = LLMClient().generate(messages, RequirementAnalysis)
+    result = await LLMClient().generate(messages, RequirementAnalysis)
 
     openai.assert_called_once_with(
         base_url="https://preflight.invalid/v1",
         api_key="test-only-key",
     )
-    create.assert_called_once_with(
+    create.assert_awaited_once_with(
         model="test-model",
         messages=messages,
         response_format={
@@ -86,11 +88,12 @@ def test_generate_requests_schema_and_parses_response(openai, analysis_payload):
         ),
     ],
 )
-def test_generate_reports_unusable_responses(openai, response, message):
+@pytest.mark.anyio
+async def test_generate_reports_unusable_responses(openai, response, message):
     openai.return_value.chat.completions.create.return_value = response
 
     with pytest.raises(LLMError) as exc:
-        LLMClient().generate([], RequirementAnalysis)
+        await LLMClient().generate([], RequirementAnalysis)
 
     assert str(exc.value) == message
 
@@ -126,13 +129,14 @@ def test_rejects_invalid_base_url_without_exposing_it(openai, monkeypatch, url):
     openai.assert_not_called()
 
 
-def test_provider_failure_is_sanitized(openai):
+@pytest.mark.anyio
+async def test_provider_failure_is_sanitized(openai):
     openai.return_value.chat.completions.create.side_effect = APIConnectionError(
         message="private provider detail", request=Mock(headers={})
     )
 
     with pytest.raises(LLMError, match=r"^The LLM provider request failed\.$"):
-        LLMClient().complete([])
+        await LLMClient().complete([])
 
 
 def test_client_rejects_control_characters_in_credentials(openai, monkeypatch):
@@ -144,12 +148,15 @@ def test_client_rejects_control_characters_in_credentials(openai, monkeypatch):
     openai.assert_not_called()
 
 
-def test_complete_requests_auto_tool_selection(openai):
+@pytest.mark.anyio
+async def test_complete_requests_auto_tool_selection(openai):
     create = openai.return_value.chat.completions.create
     create.return_value = completion("Finished")
-    assert LLMClient().complete([], TOOLS).content == "Finished"
+    assert (await LLMClient().complete([], TOOLS)).content == "Finished"
 
-    create.assert_called_once_with(model="test-model", messages=[], tools=TOOLS, tool_choice="auto")
+    create.assert_awaited_once_with(
+        model="test-model", messages=[], tools=TOOLS, tool_choice="auto"
+    )
 
 
 def function_call(call_id: str = "c1", arguments: object = "{}"):
@@ -192,17 +199,19 @@ def function_call(call_id: str = "c1", arguments: object = "{}"):
         ),
     ],
 )
-def test_complete_rejects_malformed_turns(openai, response):
+@pytest.mark.anyio
+async def test_complete_rejects_malformed_turns(openai, response):
     openai.return_value.chat.completions.create.return_value = response
 
     with pytest.raises(LLMError, match=r"^The model"):
-        LLMClient().complete([], TOOLS)
+        await LLMClient().complete([], TOOLS)
 
 
-def test_complete_leaves_json_argument_validation_to_executor(openai):
+@pytest.mark.anyio
+async def test_complete_leaves_json_argument_validation_to_executor(openai):
     call = function_call(arguments="invalid json")
     openai.return_value.chat.completions.create.return_value = completion(
         None, finish_reason="tool_calls", tool_calls=[call]
     )
 
-    assert LLMClient().complete([], TOOLS).tool_calls == [call]
+    assert (await LLMClient().complete([], TOOLS)).tool_calls == [call]

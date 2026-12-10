@@ -1,16 +1,50 @@
 import argparse
+import asyncio
+import json
 import sys
+from contextlib import AsyncExitStack
+from dataclasses import asdict
 from pathlib import Path
 
 from dotenv import load_dotenv
 
+from preflight.agent.models import ToolExecutionEvent
 from preflight.agent.runner import AgentRunner
 from preflight.analyzer import RequirementAnalyzer
 from preflight.llm import LLMClient, LLMError
-from preflight.models import Requirement
+from preflight.mcp.stdio import MCPSetupError, connect_stdio_tools
+from preflight.models import AnalysisResult, Requirement
 from preflight.tools.executor import ToolExecutor
-from preflight.tools.registry import ToolRegistry
+from preflight.tools.registry import TOOL_NAME, ToolRegistry
 from preflight.tools.repository import RepositoryTools, register_repository_tools
+
+
+def _trace_tool(event: ToolExecutionEvent) -> None:
+    print(json.dumps(asdict(event)), file=sys.stderr)
+
+
+async def _analyze(
+    requirement: Requirement,
+    repository: RepositoryTools,
+    max_iterations: int,
+    mcp_stdio: tuple[str, Path] | None,
+    trace_tools: bool,
+) -> AnalysisResult:
+    async with AsyncExitStack() as stack:
+        llm = LLMClient()
+        stack.push_async_callback(llm.aclose)
+        registry = ToolRegistry()
+        register_repository_tools(registry, repository)
+        if mcp_stdio is not None:
+            await stack.enter_async_context(connect_stdio_tools(registry, *mcp_stdio))
+        agent = AgentRunner(
+            llm,
+            registry,
+            ToolExecutor(registry),
+            max_iterations,
+            trace=_trace_tool if trace_tools else None,
+        )
+        return await RequirementAnalyzer(llm, agent).analyze(requirement)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -24,7 +58,22 @@ def main(argv: list[str] | None = None) -> int:
         default=15,
         help="Maximum investigation inference turns (default: %(default)s)",
     )
+    parser.add_argument(
+        "--mcp-stdio",
+        nargs=2,
+        metavar=("NAME", "PYTHON_SCRIPT"),
+        help="Enable tools from one trusted local Python MCP server over stdio",
+    )
+    parser.add_argument(
+        "--trace-tools", action="store_true", help="Write sanitized tool execution events to stderr"
+    )
     args = parser.parse_args(argv)
+    mcp_stdio = None
+    if args.mcp_stdio is not None:
+        name, script = args.mcp_stdio
+        if not TOOL_NAME.fullmatch(name) or len(name) > 61:
+            parser.error("--mcp-stdio NAME must match [A-Za-z0-9_-]{1,61}")
+        mcp_stdio = (name, Path(script))
     if args.max_iterations < 1:
         parser.error("--max-iterations must be positive")
 
@@ -47,15 +96,13 @@ def main(argv: list[str] | None = None) -> int:
         requirement = Requirement(description=description)
 
         load_dotenv()
-        llm = LLMClient()
-        registry = ToolRegistry()
-        register_repository_tools(registry, repository)
-        agent = AgentRunner(llm, registry, ToolExecutor(registry), args.max_iterations)
-        result = RequirementAnalyzer(llm, agent).analyze(requirement)
+        result = asyncio.run(
+            _analyze(requirement, repository, args.max_iterations, mcp_stdio, args.trace_tools)
+        )
     except EOFError:
         print("Error: No requirement was provided.", file=sys.stderr)
         return 1
-    except LLMError as error:
+    except (LLMError, MCPSetupError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     except OSError:

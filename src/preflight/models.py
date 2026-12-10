@@ -1,6 +1,6 @@
 from pydantic import BaseModel, ConfigDict, field_validator
 
-from preflight.agent.models import AgentStatus
+from preflight.agent.models import AgentStatus, RepositoryEvidenceStatus
 
 
 class Requirement(BaseModel):
@@ -29,4 +29,5 @@ class RequirementAnalysis(BaseModel):
 class AnalysisResult(BaseModel):
     investigation_status: AgentStatus
     investigation_iterations: int
+    repository_evidence_status: RepositoryEvidenceStatus
     analysis: RequirementAnalysis

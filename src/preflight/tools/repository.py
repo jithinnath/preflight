@@ -12,7 +12,7 @@ from typing import ClassVar, TypedDict
 from pathspec import GitIgnoreSpec
 from pydantic import BaseModel, ConfigDict, Field
 
-from preflight.tools.models import Tool
+from preflight.tools.models import Tool, ToolPurpose
 from preflight.tools.registry import ToolRegistry
 
 type IgnoreRules = tuple[tuple[str, GitIgnoreSpec], ...]
@@ -334,37 +334,42 @@ class RepositoryTools:
 def register_repository_tools(registry: ToolRegistry, repository: RepositoryTools) -> None:
 
     registry.register(
-        Tool(
+        Tool.from_pydantic(
             name="list_files",
             description=(
                 "List up to 200 eligible immediate children of a repository-relative "
                 "directory. Use '.' for root orientation. Directories end in '/'."
             ),
-            input_schema=ListFilesInput,
-            handler=repository.list_files,
+            input_model=ListFilesInput,
+            purpose=ToolPurpose.REPOSITORY_EVIDENCE,
+            operation=lambda arguments: repository.list_files(arguments.directory),
         )
     )
 
     registry.register(
-        Tool(
+        Tool.from_pydantic(
             name="search_code",
             description=(
                 "Find up to 30 case-insensitive literal line matches in eligible files. "
                 "Scope recursively to a relevant directory when known. "
                 "Returns repository-relative paths, line numbers and excerpts."
             ),
-            input_schema=SearchCodeInput,
-            handler=repository.search_code,
+            input_model=SearchCodeInput,
+            purpose=ToolPurpose.REPOSITORY_EVIDENCE,
+            operation=lambda arguments: repository.search_code(
+                arguments.query, arguments.directory
+            ),
         )
     )
 
     registry.register(
-        Tool(
+        Tool.from_pydantic(
             name="read_file",
             description=(
                 "Read an eligible UTF-8 file up to 50,000 bytes by repository-relative path."
             ),
-            input_schema=ReadFileInput,
-            handler=repository.read_file,
+            input_model=ReadFileInput,
+            purpose=ToolPurpose.REPOSITORY_EVIDENCE,
+            operation=lambda arguments: repository.read_file(arguments.path),
         )
     )

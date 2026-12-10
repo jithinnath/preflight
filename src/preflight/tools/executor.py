@@ -1,53 +1,58 @@
-from pydantic import ValidationError
+import json
+import math
+from typing import cast
 
-from preflight.tools.models import ToolError, ToolResult
-from preflight.tools.registry import ToolRegistry
+from preflight.tools.models import ToolArguments, ToolResult
+from preflight.tools.registry import InvalidToolSchema, ToolRegistry
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON number")
+    return number
 
 
 class ToolExecutor:
     def __init__(self, registry: ToolRegistry) -> None:
         self.registry = registry
 
-    def execute(self, name: str, raw_arguments: str) -> ToolResult:
-
+    async def execute(self, name: str, raw_arguments: str) -> ToolResult:
         tool = self.registry.get(name)
-
         if tool is None:
-            return self._failure("UNKNOWN_TOOL", "Requested tool is not registered")
+            return ToolResult.failure("UNKNOWN_TOOL", "Requested tool is not registered")
 
         try:
-            arguments = tool.input_schema.model_validate_json(raw_arguments)
-
-        except ValidationError:
-            return self._failure(
-                "INVALID_ARGUMENTS",
-                "Arguments must match the advertised tool schema",
+            if tool.argument_byte_limit is not None and (
+                len(raw_arguments) > tool.argument_byte_limit
+                or len(raw_arguments.encode("utf-8")) > tool.argument_byte_limit
+            ):
+                return ToolResult.failure(
+                    "ARGUMENTS_TOO_LARGE", "Arguments exceeded the size limit"
+                )
+            decoded: object = json.loads(
+                raw_arguments, parse_float=_finite_float, parse_constant=_finite_float
             )
+            if not isinstance(decoded, dict):
+                return ToolResult.invalid_arguments()
+            arguments = cast(ToolArguments, decoded)
+            if not self.registry.validate_arguments(name, arguments):
+                return ToolResult.invalid_arguments()
+        except (ValueError, RecursionError):
+            return ToolResult.invalid_arguments()
+        except InvalidToolSchema:
+            return ToolResult.failure("INVALID_TOOL_SCHEMA", "Tool schema could not be evaluated")
 
         try:
-            result = tool.handler(**arguments.model_dump())
-
+            result = await tool.handler(arguments)
             # Normalize within the error boundary before handing data to the runner.
-            payload = ToolResult(success=True, data=result).model_dump_json(warnings="error")
+            payload = result.model_dump_json(warnings="error")
             return ToolResult.model_validate_json(payload)
-
         except FileNotFoundError:
-            return self._failure("FILE_NOT_FOUND", "Requested file does not exist")
-
+            return ToolResult.failure("FILE_NOT_FOUND", "Requested file does not exist")
         except PermissionError:
-            return self._failure("ACCESS_DENIED", "Access to the requested resource is denied")
-
+            return ToolResult.failure("ACCESS_DENIED", "Access to the requested resource is denied")
         except TimeoutError:
-            return self._failure("TIMEOUT", "Tool execution timed out", retryable=True)
-
+            return ToolResult.failure("TIMEOUT", "Tool execution timed out", retryable=True)
         except Exception:
-            # Unexpected handler and serialization errors must stay inside the executor.
-            return self._failure("EXECUTION_ERROR", "Tool execution failed")
-
-    @staticmethod
-    def _failure(code: str, message: str, retryable: bool = False) -> ToolResult:
-
-        return ToolResult(
-            success=False,
-            error=ToolError(code=code, message=message, retryable=retryable),
-        )
+            return ToolResult.failure("EXECUTION_ERROR", "Tool execution failed")

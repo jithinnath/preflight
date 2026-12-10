@@ -12,3 +12,8 @@ def analysis_payload():
         "edge_cases": ["A link has already been redeemed."],
         "test_scenarios": ["Redeem a valid reset link."],
     }
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"

@@ -11,8 +11,8 @@ class RequirementAnalyzer:
         self.llm = llm
         self.agent = agent
 
-    def analyze(self, requirement: Requirement) -> AnalysisResult:
-        investigation = self.agent.run(
+    async def analyze(self, requirement: Requirement) -> AnalysisResult:
+        investigation = await self.agent.run(
             [
                 {"role": "system", "content": INVESTIGATION_PROMPT},
                 {"role": "user", "content": requirement.description},
@@ -23,12 +23,15 @@ class RequirementAnalyzer:
             {
                 "role": "user",
                 "content": (
-                    f"Investigation status: {investigation.status.value}\n\n{FINALIZATION_PROMPT}"
+                    f"Investigation status: {investigation.status.value}\n"
+                    f"Repository evidence status: {investigation.repository_evidence_status.value}"
+                    f"\n\n{FINALIZATION_PROMPT}"
                 ),
             },
         ]
         return AnalysisResult(
             investigation_status=investigation.status,
             investigation_iterations=investigation.iterations,
-            analysis=self.llm.generate(messages, RequirementAnalysis),
+            repository_evidence_status=investigation.repository_evidence_status,
+            analysis=await self.llm.generate(messages, RequirementAnalysis),
         )

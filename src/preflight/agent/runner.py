@@ -1,4 +1,6 @@
-from collections.abc import Sequence
+import asyncio
+from collections.abc import Callable, Sequence
+from time import monotonic
 
 from openai.types.chat import (
     ChatCompletionAssistantMessageParam,
@@ -6,9 +8,15 @@ from openai.types.chat import (
     ChatCompletionMessageToolCallUnionParam,
 )
 
-from preflight.agent.models import AgentResult, AgentStatus
+from preflight.agent.models import (
+    AgentResult,
+    AgentStatus,
+    RepositoryEvidenceStatus,
+    ToolExecutionEvent,
+)
 from preflight.llm import LLMClient, LLMError
 from preflight.tools.executor import ToolExecutor
+from preflight.tools.models import ToolPurpose, ToolResult
 from preflight.tools.registry import ToolRegistry
 
 
@@ -19,6 +27,9 @@ class AgentRunner:
         registry: ToolRegistry,
         executor: ToolExecutor,
         max_iterations: int = 10,
+        *,
+        repository_evidence_required: bool = True,
+        trace: Callable[[ToolExecutionEvent], None] | None = None,
     ) -> None:
         if type(max_iterations) is not int or max_iterations < 1:
             raise ValueError("max_iterations must be a positive integer")
@@ -29,14 +40,41 @@ class AgentRunner:
         self.registry = registry
         self.executor = executor
         self.max_iterations = max_iterations
+        self.repository_evidence_required = repository_evidence_required
+        self.trace = trace
 
-    def run(self, messages: Sequence[ChatCompletionMessageParam]) -> AgentResult:
+    async def _execute(self, name: str, arguments: str, iteration: int) -> ToolResult:
+        tool = self.registry.get(name)
+        if self.trace is None or tool is None:
+            return await self.executor.execute(name, arguments)
+        started = monotonic()
+        outcome = "failure"
+        try:
+            result = await self.executor.execute(name, arguments)
+            if result.success:
+                outcome = "success"
+            return result
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        finally:
+            self.trace(
+                ToolExecutionEvent(
+                    iteration, tool.name, tool.source, outcome, (monotonic() - started) * 1000
+                )
+            )
+
+    async def run(self, messages: Sequence[ChatCompletionMessageParam]) -> AgentResult:
         transcript = list(messages)
         tools = self.registry.get_definitions()
-        has_successful_tool_result = False
+        evidence_status = (
+            RepositoryEvidenceStatus.UNAVAILABLE
+            if self.repository_evidence_required
+            else RepositoryEvidenceStatus.NOT_REQUIRED
+        )
 
         for iteration in range(1, self.max_iterations + 1):
-            message = self.llm.complete(messages=transcript.copy(), tools=tools)
+            message = await self.llm.complete(messages=transcript.copy(), tools=tools)
             assistant: ChatCompletionAssistantMessageParam = {"role": "assistant"}
             if message.content is not None:
                 assistant["content"] = message.content
@@ -48,11 +86,12 @@ class AgentRunner:
                 return AgentResult(
                     status=(
                         AgentStatus.COMPLETED
-                        if has_successful_tool_result or not tools
+                        if evidence_status is not RepositoryEvidenceStatus.UNAVAILABLE
                         else AgentStatus.INCOMPLETE
                     ),
                     messages=transcript,
                     iterations=iteration,
+                    repository_evidence_status=evidence_status,
                     final_response=message.content,
                 )
 
@@ -71,8 +110,16 @@ class AgentRunner:
                         },
                     }
                 )
-                result = self.executor.execute(call.function.name, call.function.arguments)
-                has_successful_tool_result |= result.success
+                name = call.function.name
+                result = await self._execute(name, call.function.arguments, iteration)
+                tool = self.registry.get(name)
+                if (
+                    evidence_status is RepositoryEvidenceStatus.UNAVAILABLE
+                    and result.success
+                    and tool is not None
+                    and tool.purpose is ToolPurpose.REPOSITORY_EVIDENCE
+                ):
+                    evidence_status = RepositoryEvidenceStatus.AVAILABLE
                 transcript.append(
                     {
                         "role": "tool",
@@ -85,4 +132,5 @@ class AgentRunner:
             status=AgentStatus.MAX_ITERATIONS,
             messages=transcript,
             iterations=self.max_iterations,
+            repository_evidence_status=evidence_status,
         )
