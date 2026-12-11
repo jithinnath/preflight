@@ -5,6 +5,7 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "httpx2>=2.18,<3",
     "jsonschema>=4.26,<5",
     "mcp>=2.3.0",
     "openai>=3.65.0",
@@ -20,6 +21,9 @@ preflight = "preflight.main:main"
 [build-system]
 requires = ["uv_build>=0.13.13,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+source-exclude = ["/notebooks/06_github_mcp.ipynb"]
 
 [dependency-groups]
 dev = [

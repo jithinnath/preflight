@@ -1,6 +1,6 @@
 # PreFlight V2
 
-PreFlight takes a software requirement and returns a repository-aware analysis with implementation steps, acceptance criteria, edge cases and test scenarios. It examines a local repository with read-only tools, can discover tools from a local MCP server, and uses a separate model request to produce structured JSON.
+PreFlight takes a software requirement and returns a repository-aware analysis with implementation steps, acceptance criteria, edge cases and test scenarios. It examines a local or GitHub repository with read-only tools, can discover tools from a local MCP server, and uses a separate model request to produce structured JSON.
 
 ## Setup
 
@@ -41,12 +41,13 @@ calls. Finalization uses one separate model request outside the investigation bu
 | `max_iterations` | The last allowed turn requested tools. Their replies are included in finalization, and the analysis is provisional. |
 
 The CLI requires repository evidence. `repository_evidence_status` is
-`available` after a successful call to a tool the application designates for
-repository evidence, and `unavailable` until then. Programmatic runs can set
+`available` after a successful repository evidence result, and `unavailable`
+until then. In GitHub mode a download status alone, an unsupported or empty
+file response, or a search with no hits leaves evidence unavailable.
+Programmatic runs can set
 `repository_evidence_required=False` on `AgentRunner` to report `not_required`.
 A successful calculator call leaves the repository evidence status unchanged.
-Availability records a successful evidence-tool call. The evidence can still be
-empty, irrelevant or insufficient to support the analysis.
+Available evidence can still be irrelevant or insufficient to support the analysis.
 
 Add `--trace-tools` to emit one JSON event per attempted registered tool call to
 stderr. Each event contains the investigation iteration, registered name, source,
@@ -71,6 +72,60 @@ local Python server. PreFlight starts the script with the current environment's
 Python interpreter in isolated mode (`-I`). Omit the flag for the local-only CLI.
 The currently locked MCP Python SDK is 2.3.0.
 
+### Inspect a GitHub repository
+
+```sh
+uv run --locked preflight --github-repo owner/repository --max-iterations 15 --trace-tools
+```
+
+GitHub mode requires an explicit `owner/repo` and uses only
+`github__get_file_contents` and `github__search_code`, discovered from the
+[official GitHub MCP server](https://github.com/github/github-mcp-server).
+Use this mode on its own. `--repo` and `--mcp-stdio` are for local runs.
+
+Set `GITHUB_PERSONAL_ACCESS_TOKEN` in the shell or the project’s `.env`. Use a
+PAT with read access to the target repository and permissions for the operations
+you need. `GITHUB_MCP_URL` defaults to `https://api.githubcopilot.com/mcp/` and
+accepts only that exact URL. PreFlight requests the `repos` toolset in read-only
+mode. Both authorized tools can provide repository evidence.
+
+For code search, use simple terms, quoted phrases and filters such as
+`language:Python` or `path:src`. PreFlight inserts a single repository qualifier.
+It accepts one matching qualifier and rejects other repository qualifiers,
+`org:` and `user:` scopes, Boolean operators, negation, regexes and escaping.
+Use unquoted repository-relative path prefixes such as `path:src/server`.
+Absolute paths, empty or traversal segments, wildcards and quoted path filters
+are rejected. The resulting query is limited to 256 characters. Pagination
+requires whole numbers and the optional sort value is `indexed`.
+
+#### Live GitHub MCP smoke test
+
+Configure the LLM settings from [Setup](#setup) and start the proxy if you use
+the local configuration. Run from the project root in Bash or Zsh with a PAT
+that can read the public example repository.
+
+```sh
+uv sync --locked --python 3.12
+printf 'GitHub PAT: ' >&2
+read -rs GITHUB_PERSONAL_ACCESS_TOKEN
+printf '\n' >&2
+export GITHUB_PERSONAL_ACCESS_TOKEN
+export GITHUB_MCP_URL=https://api.githubcopilot.com/mcp/
+smoke_json="$(mktemp)"
+printf '%s\n' 'Use github__get_file_contents to read README.md. Include the exact README line that introduces remote server configuration and cite README.md. Use github__search_code to search for StreamableHTTP and cite a matching file if any.' |
+  uv run --locked preflight --github-repo github/github-mcp-server --max-iterations 15 --trace-tools > "$smoke_json"
+unset GITHUB_PERSONAL_ACCESS_TOKEN
+uv run --locked python -m json.tool "$smoke_json"
+```
+
+Look for a successful `github__get_file_contents` trace event on stderr and
+`"repository_evidence_status": "available"` in the JSON. Compare the quoted
+line with the repository README. A search with no hits can reflect the token’s
+permissions or GitHub’s code indexing. An investigation that uses its full turn
+budget still proceeds to provisional finalization. A failed GitHub session
+termination, SDK shutdown, or HTTP client closure emits a warning on stderr
+and preserves the analysis JSON.
+
 ## Architecture
 
 - The CLI uses `asyncio.run()` to run one analysis. `LLMClient` uses
@@ -81,20 +136,33 @@ The currently locked MCP Python SDK is 2.3.0.
   awaiting each tool's injected handler. Repository handlers also run the
   original Pydantic validation and normalization, then move blocking filesystem
   operations to worker threads.
-- The MCP adapter discovers paginated tool definitions at startup and registers
-  the catalog atomically in the same registry as the repository tools. Names
-  compatible with the provider keep `server_name__tool_name` when available.
+- Stdio and Streamable HTTP manage transport and SDK session lifetimes. Shared
+  MCP tool code uses the SDK's typed request interface to discover paginated
+  definitions at startup and register them atomically in the existing registry.
+  Names compatible with the provider keep `server_name__tool_name` when available.
   Other names get a deterministic alias with a truncated, normalized prefix and
   a hash suffix. Collision handling reserves compatible aliases first. Each
   handler dispatches the original MCP name on the same connection.
 - Application-defined tool purpose controls repository evidence eligibility
   independently of the tool's source. Discovered stdio tools have general
-  purpose. The application can designate tools from other sources as repository
-  evidence tools.
+  purpose. The GitHub integration designates its two authorized tools as
+  repository evidence tools and checks their arguments before each request.
 - The MCP connection spans investigation and finalization and closes when the
   analysis exits. The runner awaits tool calls sequentially, records replies in
   order, and bounds investigation turns. The analyzer sends the transcript to
   the finalizer and attaches the runner's status, turn count and evidence status.
+  The GitHub HTTP transport runs in a separate task so SDK transport failures
+  leave the investigation able to finalize. Initialization or discovery
+  failures stop setup. A disconnected session returns `MCP_CONNECTION_CLOSED`
+  for in-flight and subsequent calls, without retrying them.
+
+The stdio imports `preflight.mcp.stdio.MCPSetupError`,
+`preflight.mcp.stdio.connect_stdio_tools`, and
+`preflight.mcp.stdio.register_mcp_tools(registry, server_name, client=...)`
+remain supported. GitHub file results containing inline resources now carry an
+object with the server status text and each resource's text, URI and MIME type.
+Ordinary text results still use a string. Consumers of GitHub tool results must
+handle both shapes and the stricter evidence and search validation described above.
 
 ## Security and limitations
 
@@ -118,9 +186,14 @@ The currently locked MCP Python SDK is 2.3.0.
   authorized for the repository and provider data.
 - MCP connection setup, discovery across all pages, and each tool call have
   independent ten-second application deadlines covering outbound writes and
-  response waits. SDK cancellation and subprocess cleanup can take additional
-  bounded time. PreFlight dispatches each tool call once. SDK session and
-  transport warnings are reduced to fixed messages, and server stderr is discarded.
+  response waits. Connections have a separate 15-second cleanup deadline.
+  GitHub mode shares that budget across SDK shutdown, remote session termination
+  when a session ID is known, and HTTP client closure. Cleanup diagnostics use
+  fixed messages and preserve completed analysis, primary errors, and caller
+  cancellation. The deadline bounds the wait on a responsive event loop.
+  A dependency that ignores cancellation can outlive that wait, and Python
+  may still wait for it during event-loop shutdown. PreFlight dispatches each
+  tool call once. Stdio server stderr is discarded.
 - MCP discovery accepts at most 100 pages and 64 tools, 1 KiB per cursor,
   32 KiB of metadata per tool and 128 KiB per catalog. Each tool's metadata also
   has a depth limit of 24 and a node limit of 2,048. These limits bound
@@ -136,13 +209,34 @@ The currently locked MCP Python SDK is 2.3.0.
   validation return `INVALID_TOOL_SCHEMA`; arguments that fail validation
   against a usable schema return `INVALID_ARGUMENTS`.
 - MCP tool arguments and serialized tool results are capped at 50,000 bytes.
-  Results use structured content when present and otherwise join text blocks
-  with newlines. Other content types are omitted. Declared output schemas are
+  General MCP results use structured content when present and otherwise join
+  text blocks with newlines. GitHub file reads extract inline text resources
+  and preserve the blob SHA reported by GitHub alongside the resource URI and
+  media type. Binary resources and resource links are rejected. Declared output schemas are
   checked against structured results after the size check. The SDK receives and
   parses the original response before the application caps apply.
-- The CLI supports one local Python stdio server per run, with discovery at
-  startup. HTTP transport, GitHub MCP integration, A2A, interactive MCP input
-  requests, and aggregate token and tool-call budgets are outside V2.
+- GitHub mode sends the PAT only to the fixed HTTPS MCP endpoint and follows
+  zero redirects. The HTTP client ignores environment-configured proxies and
+  certificate overrides. Setup failures and SDK diagnostics use fixed messages.
+  The GitHub stream redacts JSON-RPC error messages and data before the SDK
+  records request spans. MCP request names and error codes may still appear in
+  spans. The application leaves external HTTP instrumentation and capture
+  outside its control. Catalog entries and successful replies containing the
+  literal PAT are rejected. Encoded or fragmented credentials and other secrets
+  in repository content can evade this check.
+- GitHub scoping applies to outgoing GitHub requests and relies on GitHub to
+  honor the tool and search semantics. It uses an owner/name pair, which GitHub
+  can redirect after a repo is renamed or transferred. File requests can use
+  GitHub refs or commit SHAs. GitHub can resolve pull-request refs and commits
+  shared across a fork network, so this scope is at the request's repository
+  name and does not provide branch or fork-network revision isolation.
+  GitHub's indexing, token permissions and service availability determine what
+  comes back. Repository content and discovered metadata can still contain
+  prompt injection. Available evidence is sent to the configured model provider.
+  See [GitHub's fork network documentation](https://docs.github.com/en/pull-requests/reference/forks).
+- The CLI supports one local Python stdio server in local mode and the official
+  GitHub endpoint in GitHub mode. A2A, interactive MCP input requests and
+  aggregate token and tool-call budgets are outside V2.
 
 See [technical debt](notes/technical-debt.md) for follow-up limitations.
 
@@ -171,8 +265,9 @@ uv export --quiet --locked --no-emit-project --output-file "$audit_requirements"
 ```
 
 Pyright checks `src/preflight` in strict mode and `tests` in standard mode. Pytest
-uses mocked model calls and a local stdio calculator fixture. It enforces at least 80% combined statement and branch coverage
-when run with `--cov`. Bandit scans the application source. pip-audit checks the
+uses mocked model calls, mocked GitHub HTTP responses and a local stdio
+calculator fixture. It enforces at least 80% combined statement and branch
+coverage when run with `--cov`. Bandit scans the application source. pip-audit checks the
 hashed runtime and development dependencies from `uv.lock` against PyPI's advisory
 service for the active platform and Python version. Investigate each finding and document
 its disposition in the pull request.
@@ -183,3 +278,5 @@ Use `uv add` or `uv add --dev` for dependency changes and include the updated
 fixes. Hooks check lint, import order, formatting, whitespace, final newlines, YAML,
 TOML, file size, and private keys. Experimental notebooks are outside the quality
 gates. The Quality workflow runs on pushes and pull requests.
+`notebooks/06_github_mcp.ipynb` is a local learning notebook. Git ignores it and
+the release build excludes it from source and wheel distributions.

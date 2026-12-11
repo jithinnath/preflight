@@ -1,1 +1,5 @@
-"""Discovery and execution adapters for explicitly configured MCP servers."""
+"""Connections and tools for explicitly configured MCP servers."""
+
+
+class MCPSetupError(Exception):
+    """A connection or discovery failure safe to display."""

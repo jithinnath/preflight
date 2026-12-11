@@ -11,10 +11,12 @@ class RequirementAnalyzer:
         self.llm = llm
         self.agent = agent
 
-    async def analyze(self, requirement: Requirement) -> AnalysisResult:
+    async def analyze(
+        self, requirement: Requirement, *, repository_context: str = ""
+    ) -> AnalysisResult:
         investigation = await self.agent.run(
             [
-                {"role": "system", "content": INVESTIGATION_PROMPT},
+                {"role": "system", "content": INVESTIGATION_PROMPT + repository_context},
                 {"role": "user", "content": requirement.description},
             ]
         )

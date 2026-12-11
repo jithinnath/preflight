@@ -12,7 +12,9 @@ from preflight.agent.models import ToolExecutionEvent
 from preflight.agent.runner import AgentRunner
 from preflight.analyzer import RequirementAnalyzer
 from preflight.llm import LLMClient, LLMError
-from preflight.mcp.stdio import MCPSetupError, connect_stdio_tools
+from preflight.mcp import MCPSetupError
+from preflight.mcp.github import GitHubRepository, connect_github_tools
+from preflight.mcp.stdio import connect_stdio_tools
 from preflight.models import AnalysisResult, Requirement
 from preflight.tools.executor import ToolExecutor
 from preflight.tools.registry import TOOL_NAME, ToolRegistry
@@ -25,16 +27,27 @@ def _trace_tool(event: ToolExecutionEvent) -> None:
 
 async def _analyze(
     requirement: Requirement,
-    repository: RepositoryTools,
+    repository: RepositoryTools | GitHubRepository,
     max_iterations: int,
     mcp_stdio: tuple[str, Path] | None,
     trace_tools: bool,
 ) -> AnalysisResult:
     async with AsyncExitStack() as stack:
+        registry = ToolRegistry()
+        repository_context = ""
+        if isinstance(repository, GitHubRepository):
+            await stack.enter_async_context(connect_github_tools(registry, repository))
+            repository_context = (
+                f"\nThe selected GitHub repository is {repository.owner}/{repository.repo}. "
+                f"Use owner={repository.owner} and repo={repository.repo} with "
+                "github__get_file_contents. Use path=/ to list the root. "
+                "For github__search_code, use simple terms joined by spaces. "
+                "The application adds the repository scope."
+            )
+        else:
+            register_repository_tools(registry, repository)
         llm = LLMClient()
         stack.push_async_callback(llm.aclose)
-        registry = ToolRegistry()
-        register_repository_tools(registry, repository)
         if mcp_stdio is not None:
             await stack.enter_async_context(connect_stdio_tools(registry, *mcp_stdio))
         agent = AgentRunner(
@@ -44,14 +57,20 @@ async def _analyze(
             max_iterations,
             trace=_trace_tool if trace_tools else None,
         )
-        return await RequirementAnalyzer(llm, agent).analyze(requirement)
+        return await RequirementAnalyzer(llm, agent).analyze(
+            requirement, repository_context=repository_context
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="PreFlight - Repository-aware requirement analysis"
     )
-    parser.add_argument("--repo", type=Path, default=".", help="Repository root directory")
+    destination = parser.add_mutually_exclusive_group()
+    destination.add_argument("--repo", type=Path, help="Local repository root (default: .)")
+    destination.add_argument(
+        "--github-repo", metavar="OWNER/REPO", help="Inspect a GitHub repository"
+    )
     parser.add_argument(
         "--max-iterations",
         type=int,
@@ -77,11 +96,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.max_iterations < 1:
         parser.error("--max-iterations must be positive")
 
-    try:
-        repository = RepositoryTools(args.repo)
-    except (OSError, RuntimeError, ValueError):
-        print("Error: Invalid repository directory.", file=sys.stderr)
-        return 1
+    repository: RepositoryTools | GitHubRepository
+    if args.github_repo is not None:
+        if mcp_stdio is not None:
+            parser.error("--mcp-stdio cannot be combined with --github-repo")
+        try:
+            repository = GitHubRepository.parse(args.github_repo)
+        except ValueError:
+            parser.error("--github-repo must use owner/repo format")
+    else:
+        try:
+            repository = RepositoryTools(args.repo or Path("."))
+        except (OSError, RuntimeError, ValueError):
+            print("Error: Invalid repository directory.", file=sys.stderr)
+            return 1
 
     try:
         if sys.stdin.isatty():

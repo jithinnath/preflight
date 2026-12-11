@@ -13,4 +13,5 @@ wheels/
 .env.*
 !.env.example
 .ipynb_checkpoints/
+/notebooks/06_github_mcp.ipynb
 .coverage

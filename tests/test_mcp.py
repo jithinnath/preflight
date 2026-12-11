@@ -7,7 +7,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
-from mcp import MCPError
+from mcp import Client, MCPError, StdioServerParameters
+from mcp.client.stdio import stdio_client
 from mcp.types import (
     REQUEST_TIMEOUT,
     CallToolRequest,
@@ -20,7 +21,11 @@ from mcp.types import (
 )
 from mcp.types import Tool as MCPTool
 
-from preflight.mcp.stdio import MCPSetupError, connect_stdio_tools, register_mcp_tools
+from preflight.mcp import MCPSetupError
+from preflight.mcp.stdio import MCPSetupError as StdioSetupError
+from preflight.mcp.stdio import connect_stdio_tools
+from preflight.mcp.stdio import register_mcp_tools as register_stdio_tools
+from preflight.mcp.tools import register_mcp_tools
 from preflight.tools.executor import ToolExecutor
 from preflight.tools.registry import ToolRegistry
 from preflight.tools.repository import RepositoryTools, register_repository_tools
@@ -43,7 +48,7 @@ def advertised(name):
 def client_with_tools(*tools):
     client = Mock()
     client.list_tools = AsyncMock(return_value=ListToolsResult(tools=list(tools)))
-    client.session.call_tool = AsyncMock(return_value=CallToolResult(content=[]))
+    client.call_tool = AsyncMock(return_value=CallToolResult(content=[]))
 
     async def send_request(request, result_type):
         if isinstance(request, ListToolsRequest):
@@ -52,9 +57,9 @@ def client_with_tools(*tools):
             return await client.list_tools(cursor=request.params.cursor)
         assert isinstance(request, CallToolRequest)
         assert result_type is CallToolResult
-        return await client.session.call_tool(request.params.name, request.params.arguments)
+        return await client.call_tool(request.params.name, request.params.arguments)
 
-    client.session.send_request = AsyncMock(side_effect=send_request)
+    client.send_request = AsyncMock(side_effect=send_request)
     return client
 
 
@@ -68,11 +73,11 @@ async def test_discovery_paginates_and_binds_names_and_clients(tmp_path):
         ListToolsResult(tools=[advertised("multiply")]),
     ]
     other = client_with_tools(advertised("add"))
-    first.session.call_tool.side_effect = [
+    first.call_tool.side_effect = [
         CallToolResult(content=[], structured_content={"result": 3}),
         CallToolResult(content=[], structured_content={"result": 6}),
     ]
-    other.session.call_tool.return_value = CallToolResult(content=[TextContent(text="other")])
+    other.call_tool.return_value = CallToolResult(content=[TextContent(text="other")])
 
     await register_mcp_tools(registry, "calc", first)
     await register_mcp_tools(registry, "second", other)
@@ -100,16 +105,16 @@ async def test_discovery_paginates_and_binds_names_and_clients(tmp_path):
     assert (await executor.execute("list_files", '{"directory":"."}')).data == ["evidence.py"]
     invalid = await executor.execute("calc__add", '{"a": "1"}')
     assert invalid.error is not None and invalid.error.code == "INVALID_ARGUMENTS"
-    first.session.call_tool.assert_not_called()
+    first.call_tool.assert_not_called()
 
     assert (await executor.execute("calc__add", '{"a":1}')).data == {"result": 3}
     assert (await executor.execute("calc__multiply", '{"a":2}')).data == {"result": 6}
     assert (await executor.execute("second__add", '{"a":3}')).data == "other"
-    assert first.session.call_tool.await_args_list == [
+    assert first.call_tool.await_args_list == [
         call("add", {"a": 1}),
         call("multiply", {"a": 2}),
     ]
-    other.session.call_tool.assert_awaited_once_with("add", {"a": 3})
+    other.call_tool.assert_awaited_once_with("add", {"a": 3})
 
 
 async def test_duplicate_discovery_fails_atomically():
@@ -154,7 +159,7 @@ async def test_discovery_rejects_a_repeated_cursor():
 async def test_normalizes_success(reply, expected):
     registry = ToolRegistry()
     client = client_with_tools(advertised("add"))
-    client.session.call_tool.return_value = reply
+    client.call_tool.return_value = reply
     await register_mcp_tools(registry, "calc", client)
 
     result = await ToolExecutor(registry).execute("calc__add", '{"a":1}')
@@ -189,8 +194,8 @@ async def test_normalizes_success(reply, expected):
 async def test_normalizes_failures_without_leaking_payload_or_retrying(reply, exception, code):
     registry = ToolRegistry()
     client = client_with_tools(advertised("add"))
-    client.session.call_tool.side_effect = exception
-    client.session.call_tool.return_value = reply
+    client.call_tool.side_effect = exception
+    client.call_tool.return_value = reply
     await register_mcp_tools(registry, "calc", client)
 
     result = await ToolExecutor(registry).execute("calc__add", '{"a":1}')
@@ -198,14 +203,14 @@ async def test_normalizes_failures_without_leaking_payload_or_retrying(reply, ex
     assert result.error is not None and result.error.code == code
     assert not result.error.retryable
     assert "private" not in result.model_dump_json()
-    client.session.call_tool.assert_awaited_once_with("add", {"a": 1})
+    client.call_tool.assert_awaited_once_with("add", {"a": 1})
 
 
 @pytest.fixture
 def mocked_connection(monkeypatch):
     client = client_with_tools(advertised("add"))
     context = Mock()
-    context.__aenter__ = AsyncMock(return_value=client)
+    context.__aenter__ = AsyncMock(return_value=Mock(session=client))
     context.__aexit__ = AsyncMock(return_value=None)
     monkeypatch.setattr("preflight.mcp.stdio.Client", Mock(return_value=context))
     return client, context
@@ -244,7 +249,7 @@ async def test_cancellation_propagates_and_closes_connection(mocked_connection):
         started.set()
         await asyncio.Future()
 
-    client.session.call_tool.side_effect = wait_for_cancel
+    client.call_tool.side_effect = wait_for_cancel
 
     async def analyze():
         registry = ToolRegistry()
@@ -257,7 +262,7 @@ async def test_cancellation_propagates_and_closes_connection(mocked_connection):
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    client.session.call_tool.assert_awaited_once_with("add", {"a": 1})
+    client.call_tool.assert_awaited_once_with("add", {"a": 1})
     context.__aexit__.assert_awaited_once_with(context, None, None, None)
 
 
@@ -294,7 +299,7 @@ async def test_live_stdio_process_exits_on_cancellation(tmp_path):
 
 
 async def test_call_deadline_includes_blocked_send_and_dispatches_once(monkeypatch):
-    monkeypatch.setattr("preflight.mcp.stdio._REQUEST_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr("preflight.mcp.tools._REQUEST_TIMEOUT_SECONDS", 0.02)
     registry = ToolRegistry()
     client = client_with_tools(advertised("add"))
     await register_mcp_tools(registry, "calc", client)
@@ -302,15 +307,15 @@ async def test_call_deadline_includes_blocked_send_and_dispatches_once(monkeypat
     async def blocked_write(*_):
         await asyncio.Future()
 
-    client.session.send_request.reset_mock(side_effect=True)
-    client.session.send_request.side_effect = blocked_write
+    client.send_request.reset_mock(side_effect=True)
+    client.send_request.side_effect = blocked_write
     result = await asyncio.wait_for(
         ToolExecutor(registry).execute("calc__add", '{"a":1}'), timeout=1
     )
 
     assert result.error is not None and result.error.code == "MCP_TIMEOUT"
     assert not result.error.retryable
-    client.session.send_request.assert_awaited_once_with(
+    client.send_request.assert_awaited_once_with(
         CallToolRequest(params=CallToolRequestParams(name="add", arguments={"a": 1})),
         CallToolResult,
     )
@@ -321,7 +326,7 @@ async def test_discovery_deadline_covers_all_pages_and_closes_connection(
 ):
     client, context = mocked_connection
     registry = ToolRegistry()
-    monkeypatch.setattr("preflight.mcp.stdio._DISCOVERY_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr("preflight.mcp.tools._DISCOVERY_TIMEOUT_SECONDS", 0.1)
 
     async def slow_page(cursor):
         await asyncio.sleep(0.06)
@@ -338,7 +343,7 @@ async def test_discovery_deadline_covers_all_pages_and_closes_connection(
 
 
 async def test_real_setup_timeout_reaps_server(monkeypatch, tmp_path):
-    monkeypatch.setattr("preflight.mcp.stdio._CONNECT_TIMEOUT_SECONDS", 0.5)
+    monkeypatch.setattr("preflight.mcp.connection.CONNECT_TIMEOUT_SECONDS", 0.5)
     pid_file = tmp_path / "pid"
     script = tmp_path / "server.py"
     script.write_text(
@@ -384,7 +389,7 @@ async def test_aliases_preserve_compatible_names_and_dispatch_original_names():
 
     for alias in aliases:
         assert (await ToolExecutor(first).execute(alias, '{"a":2}')).success
-    assert client.session.call_tool.await_args_list == [call(name, {"a": 2}) for name in names]
+    assert client.call_tool.await_args_list == [call(name, {"a": 2}) for name in names]
 
 
 @pytest.mark.parametrize(
@@ -442,16 +447,14 @@ async def test_bounded_output_schema_validation_and_argument_size():
     executor = ToolExecutor(registry)
     too_large = await executor.execute("calc__add", " " * 50_001)
     assert too_large.error is not None and too_large.error.code == "ARGUMENTS_TOO_LARGE"
-    client.session.call_tool.assert_not_called()
+    client.call_tool.assert_not_called()
 
-    client.session.call_tool.return_value = CallToolResult(
-        content=[], structured_content="private output"
-    )
+    client.call_tool.return_value = CallToolResult(content=[], structured_content="private output")
     invalid = await executor.execute("calc__add", '{"a":1}')
     assert invalid.error is not None and invalid.error.code == "MCP_PROTOCOL_ERROR"
     assert "private" not in invalid.model_dump_json()
 
-    client.session.call_tool.return_value = CallToolResult(content=[], structured_content=2)
+    client.call_tool.return_value = CallToolResult(content=[], structured_content=2)
     assert (await executor.execute("calc__add", '{"a":1}')).data == 2
 
 
@@ -509,3 +512,13 @@ async def test_sanitized_logging_scope_is_restored():
     async with connect_stdio_tools(ToolRegistry(), "calc", SERVER):
         assert len(logger.filters) == len(original) + 1
     assert logger.filters == original
+
+
+async def test_legacy_stdio_registration_accepts_client_keyword():
+    assert StdioSetupError is MCPSetupError
+    registry = ToolRegistry()
+    parameters = StdioServerParameters(command=sys.executable, args=["-I", str(SERVER)])
+    async with Client(stdio_client(parameters), cache=None) as client:
+        await register_stdio_tools(registry, "calc", client=client)
+        result = await ToolExecutor(registry).execute("calc__multiply", '{"a":6,"b":7}')
+        assert result.success and result.data == {"result": 42}
