@@ -126,9 +126,64 @@ budget still proceeds to provisional finalization. A failed GitHub session
 termination, SDK shutdown, or HTTP client closure emits a warning on stderr
 and preserves the analysis JSON.
 
+## A2A server
+
+Configure the model as described in [Setup](#setup), then start the A2A 1.0
+JSON-RPC server from the project root. Each instance requires one repository
+selected by the operator at startup.
+
+```sh
+uv run --locked preflight-a2a --repo . --max-iterations 8
+```
+
+For GitHub, use `--github-repo owner/repository` and the PAT and endpoint settings
+from [GitHub mode](#inspect-a-github-repository). The listener defaults to
+`127.0.0.1:9999`. Use `--host` and `--port` to change the listener. The Agent Card
+defaults to advertising the loopback URL and bind port. Use `--advertised-url`
+to publish the client-facing JSON-RPC URL when using a reverse proxy.
+
+In a second shell, discover the Agent Card, submit a plain-text requirement and
+retrieve the saved task. The `SendMessage` call waits for analysis by default.
+
+```sh
+curl --fail-with-body -sS http://127.0.0.1:9999/.well-known/agent-card.json
+
+response=$(curl --fail-with-body -sS http://127.0.0.1:9999/ \
+  -H 'Content-Type: application/json' -H 'A2A-Version: 1.0' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{
+    "messageId":"preflight-smoke-1","role":"ROLE_USER","parts":[{"text":
+    "Read README.md and plan how to document the existing CLI smoke tests."}]
+  }}}')
+printf '%s\n' "$response"
+task_id=$(printf '%s\n' "$response" | uv run --locked python -c \
+  'import json, sys; print(json.load(sys.stdin)["result"]["task"]["id"])')
+
+curl --fail-with-body -sS http://127.0.0.1:9999/ \
+  -H 'Content-Type: application/json' -H 'A2A-Version: 1.0' \
+  -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"GetTask\",\"params\":{\"id\":\"$task_id\"}}"
+```
+
+The `requirement-analysis` artifact contains the same analysis envelope as the
+CLI under `parts[0].data`. An A2A task reaches `TASK_STATE_COMPLETED` when the
+analysis is delivered. Read `investigation_status`, `repository_evidence_status`
+and `artifact.metadata.provisional` to determine whether it is provisional.
+For polling, set `params.configuration.returnImmediately` to `true` and use
+`GetTask` or `CancelTask` with the returned ID. Send each requirement as a new
+task.
+
+The server is single-process and holds tasks and artifacts in memory until
+restart. It has no built-in client authentication, so every caller with access
+to the listener can request analysis of the selected repository and access task
+data. Keep it on loopback for trusted clients, or enforce authentication, access
+control and TLS at a trusted proxy before exposing it. Requests cannot change the
+repository or the MCP endpoint. Streaming and push notifications are disabled.
+
 ## Architecture
 
-- The CLI uses `asyncio.run()` to run one analysis. `LLMClient` uses
+- The CLI uses `asyncio.run()` to run one analysis. The A2A adapter uses the
+  SDK's request handler and task store to manage the lifecycle of each request.
+  Both entry points use the same runtime composition, which owns the tool
+  registry, model client and any MCP connections for each analysis. `LLMClient` uses
   `AsyncOpenAI` for investigation and validates structured finalization with
   Pydantic. It retains the OpenAI SDK's existing request retry behavior.
 - The registry validates JSON Schema tool definitions at registration. The
@@ -234,9 +289,9 @@ handle both shapes and the stricter evidence and search validation described abo
   comes back. Repository content and discovered metadata can still contain
   prompt injection. Available evidence is sent to the configured model provider.
   See [GitHub's fork network documentation](https://docs.github.com/en/pull-requests/reference/forks).
-- The CLI supports one local Python stdio server in local mode and the official
-  GitHub endpoint in GitHub mode. A2A, interactive MCP input requests and
-  aggregate token and tool-call budgets are outside V2.
+- The CLI supports one local Python stdio server in local mode. Both entry points
+  support the official GitHub endpoint in GitHub mode. Interactive MCP input
+  requests and aggregate token and tool-call budgets are outside V2.
 
 See [technical debt](notes/technical-debt.md) for follow-up limitations.
 

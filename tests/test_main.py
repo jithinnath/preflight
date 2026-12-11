@@ -20,7 +20,7 @@ from preflight.models import RequirementAnalysis
 def cli(monkeypatch, tmp_path):
     startup = Mock()
     monkeypatch.setattr("preflight.main.load_dotenv", startup.load_dotenv)
-    monkeypatch.setattr("preflight.main.LLMClient", startup.client)
+    monkeypatch.setattr("preflight.runtime.LLMClient", startup.client)
     monkeypatch.setattr("sys.stdin", io.StringIO("Allow password resets.\nUse email.\n"))
     monkeypatch.chdir(tmp_path)
     startup.client.return_value.aclose = AsyncMock()

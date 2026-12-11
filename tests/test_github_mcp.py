@@ -513,7 +513,7 @@ def test_cli_github_evidence_trace_and_connection_through_finalization(
         return RequirementAnalysis.model_validate(analysis_payload)
 
     monkeypatch.setattr(
-        "preflight.main.LLMClient",
+        "preflight.runtime.LLMClient",
         Mock(return_value=Mock(complete=complete, generate=generate, aclose=AsyncMock())),
     )
     assert main(["--github-repo", "Owner/Example", "--max-iterations", "1", "--trace-tools"]) == 0
@@ -547,7 +547,7 @@ def test_cli_does_not_create_model_client_if_github_auth_is_missing(github, monk
     monkeypatch.setattr("sys.stdin", io.StringIO("Inspect a GitHub project"))
     monkeypatch.delenv("GITHUB_PERSONAL_ACCESS_TOKEN")
     llm = Mock()
-    monkeypatch.setattr("preflight.main.LLMClient", llm)
+    monkeypatch.setattr("preflight.runtime.LLMClient", llm)
     assert main(["--github-repo", "Owner/Example"]) == 1
     llm.assert_not_called()
     assert github.clients == []
@@ -847,7 +847,7 @@ def test_cli_finalizes_with_available_content_and_preserves_stdout(
         generate=AsyncMock(side_effect=generate),
         aclose=AsyncMock(),
     )
-    monkeypatch.setattr("preflight.main.LLMClient", Mock(return_value=llm))
+    monkeypatch.setattr("preflight.runtime.LLMClient", Mock(return_value=llm))
     monkeypatch.setattr("preflight.main.load_dotenv", Mock())
     monkeypatch.setattr("sys.stdin", io.StringIO("Inspect a GitHub project"))
     assert main(["--github-repo", "Owner/Example", "--max-iterations", "1"]) == 0
@@ -931,7 +931,7 @@ def test_cli_setup_transport_failure_leaves_stdout_empty(
     monkeypatch.setattr("preflight.main.load_dotenv", Mock())
     monkeypatch.setattr("sys.stdin", io.StringIO("Inspect a GitHub project"))
     llm = Mock()
-    monkeypatch.setattr("preflight.main.LLMClient", llm)
+    monkeypatch.setattr("preflight.runtime.LLMClient", llm)
     assert main(["--github-repo", "Owner/Example"]) == 1
     llm.assert_not_called()
     captured = capsys.readouterr()
@@ -1045,7 +1045,7 @@ def test_cli_http_cleanup_preserves_completed_analysis_or_interrupt(
         generate=AsyncMock(return_value=RequirementAnalysis.model_validate(analysis_payload)),
         aclose=AsyncMock(),
     )
-    monkeypatch.setattr("preflight.main.LLMClient", Mock(return_value=llm))
+    monkeypatch.setattr("preflight.runtime.LLMClient", Mock(return_value=llm))
     monkeypatch.setattr("preflight.main.load_dotenv", Mock())
     monkeypatch.setattr("sys.stdin", io.StringIO("Inspect a GitHub project"))
     with caplog.at_level(logging.DEBUG):

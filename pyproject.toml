@@ -5,6 +5,8 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "a2a-sdk>=1.4.1",
+    "fastapi>=0.167.0",
     "httpx2>=2.18,<3",
     "jsonschema>=4.26,<5",
     "mcp>=2.3.0",
@@ -13,10 +15,12 @@ dependencies = [
     "pydantic>=2.14.4",
     "python-dotenv>=1.2.4",
     "referencing>=0.37,<1",
+    "uvicorn>=0.56.0",
 ]
 
 [project.scripts]
 preflight = "preflight.main:main"
+preflight-a2a = "preflight.a2a.server:main"
 
 [build-system]
 requires = ["uv_build>=0.13.13,<0.14.0"]
