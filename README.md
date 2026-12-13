@@ -171,12 +171,32 @@ For polling, set `params.configuration.returnImmediately` to `true` and use
 `GetTask` or `CancelTask` with the returned ID. Send each requirement as a new
 task.
 
+Use `SendStreamingMessage` to follow the task over Server-Sent Events. `-N`
+disables curl's output buffering so events appear as they arrive.
+
+```sh
+curl --fail-with-body -NsS http://127.0.0.1:9999/ \
+  -H 'Content-Type: application/json' -H 'Accept: text/event-stream' -H 'A2A-Version: 1.0' \
+  -d '{"jsonrpc":"2.0","id":3,"method":"SendStreamingMessage","params":{"message":{
+    "messageId":"preflight-stream-smoke-1","role":"ROLE_USER","parts":[{"text":
+    "Read README.md and plan how to document the existing CLI smoke tests."}]
+  }}}'
+```
+
+A valid request emits a `task` in `TASK_STATE_SUBMITTED`, then a `statusUpdate`
+in `TASK_STATE_WORKING`. On success, an `artifactUpdate` carries the complete
+`requirement-analysis` artifact and its provisional metadata, followed by a
+`statusUpdate` in `TASK_STATE_COMPLETED`. An analysis failure ends with
+`TASK_STATE_FAILED` and a generic error message. Use the ID from the first
+event with `GetTask` to retrieve the stored task. The stream carries task
+lifecycle events and the final analysis as a single artifact.
+
 The server is single-process and holds tasks and artifacts in memory until
 restart. It has no built-in client authentication, so every caller with access
 to the listener can request analysis of the selected repository and access task
 data. Keep it on loopback for trusted clients, or enforce authentication, access
 control and TLS at a trusted proxy before exposing it. Requests cannot change the
-repository or the MCP endpoint. Streaming and push notifications are disabled.
+repository or the MCP endpoint. Push notifications are disabled.
 
 ## Architecture
 

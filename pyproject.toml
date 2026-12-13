@@ -5,7 +5,7 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "a2a-sdk>=1.4.1",
+    "a2a-sdk[http-server]>=1.4.1",
     "fastapi>=0.167.0",
     "httpx2>=2.18,<3",
     "jsonschema>=4.26,<5",

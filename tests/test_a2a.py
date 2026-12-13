@@ -47,6 +47,19 @@ def message(parts):
     return {"messageId": "requirement-1", "role": "ROLE_USER", "parts": parts}
 
 
+def stream_results(response):
+    assert response.status_code == 200
+    assert response.headers["content-type"].split(";", 1)[0] == "text/event-stream"
+    results = []
+    for line in response.iter_lines():
+        if line.startswith("data: "):
+            event = json.loads(line.removeprefix("data: "))
+            assert event["jsonrpc"] == "2.0"
+            assert event["id"] == 1
+            results.append(event["result"])
+    return results
+
+
 def test_agent_card():
     card = create_agent_card("https://preflight.example/rpc")
     assert card.name == "PreFlight"
@@ -57,7 +70,7 @@ def test_agent_card():
         "JSONRPC",
         "1.0",
     )
-    assert not card.capabilities.streaming
+    assert card.capabilities.streaming
     assert not card.capabilities.push_notifications
     assert card.default_input_modes == ["text/plain"]
     assert card.default_output_modes == ["application/json"]
@@ -140,8 +153,9 @@ def llm(monkeypatch, analysis_payload):
     return client
 
 
+@pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage"])
 def test_http_send_get_and_local_repository_authorization(
-    monkeypatch, tmp_path, llm, analysis_payload
+    monkeypatch, tmp_path, llm, analysis_payload, method
 ):
     authorized = tmp_path / "authorized"
     authorized.mkdir()
@@ -176,13 +190,33 @@ def test_http_send_get_and_local_repository_authorization(
     ) as client:
         card = client.get("/.well-known/agent-card.json").json()
         assert card["supportedInterfaces"][0]["url"] == URL
-        sent = rpc(client, "SendMessage", params)
+        assert card["capabilities"]["streaming"] is True
+        sent = rpc(client, method, params)
         assert sent.status_code == 200
-        task = sent.json()["result"]["task"]
+        if method == "SendStreamingMessage":
+            submitted, working, artifact_event, completed = stream_results(sent)
+            task = submitted["task"]
+            assert task["status"]["state"] == "TASK_STATE_SUBMITTED"
+            working = working["statusUpdate"]
+            artifact_event = artifact_event["artifactUpdate"]
+            completed = completed["statusUpdate"]
+            assert working["status"]["state"] == "TASK_STATE_WORKING"
+            assert completed["status"]["state"] == "TASK_STATE_COMPLETED"
+            for event in (working, artifact_event, completed):
+                assert (event["taskId"], event["contextId"]) == (task["id"], task["contextId"])
+            assert artifact_event["lastChunk"] is True
+            artifact = artifact_event["artifact"]
+        else:
+            assert sent.headers["content-type"] == "application/json"
+            task = sent.json()["result"]["task"]
+            assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+            [artifact] = task["artifacts"]
+
         stored = rpc(client, "GetTask", {"id": task["id"]}).json()["result"]
-        assert task["status"]["state"] == "TASK_STATE_COMPLETED"
-        assert stored["artifacts"] == task["artifacts"]
-        [artifact] = task["artifacts"]
+        assert stored["status"]["state"] == "TASK_STATE_COMPLETED"
+        assert stored["artifacts"] == [artifact]
+        assert artifact["name"] == "requirement-analysis"
+        assert artifact["parts"][0]["mediaType"] == "application/json"
         assert artifact["metadata"] == {"provisional": True}
         assert artifact["parts"][0]["data"] == {
             "investigation_status": "max_iterations",
@@ -202,6 +236,28 @@ def test_http_send_get_and_local_repository_authorization(
     assert replies["list"]["data"] == ["allowed.py"]
     assert replies["escape"]["success"] is False
     assert "private.py" not in str(replies)
+
+
+def test_http_stream_sanitizes_analysis_failure(tmp_path, llm):
+    llm.generate.side_effect = RuntimeError("private token and repository contents")
+    with TestClient(create_app(RepositoryTools(tmp_path), advertised_url=URL)) as client:
+        response = rpc(
+            client, "SendStreamingMessage", {"message": message([{"text": "Plan feature"}])}
+        )
+        submitted, working, failed = stream_results(response)
+        task = submitted["task"]
+        assert task["status"]["state"] == "TASK_STATE_SUBMITTED"
+        assert working["statusUpdate"]["status"]["state"] == "TASK_STATE_WORKING"
+        failed = failed["statusUpdate"]
+        assert failed["taskId"] == task["id"]
+        assert failed["status"]["state"] == "TASK_STATE_FAILED"
+        assert failed["status"]["message"]["parts"][0]["text"] == "Requirement analysis failed."
+        assert "private token" not in response.text
+        stored = rpc(client, "GetTask", {"id": task["id"]}).json()["result"]
+        assert stored["status"] == failed["status"]
+        assert "artifacts" not in stored
+    llm.generate.assert_awaited_once()
+    llm.aclose.assert_awaited_once()
 
 
 @pytest.mark.parametrize(

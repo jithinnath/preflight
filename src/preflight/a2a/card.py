@@ -14,7 +14,7 @@ def create_agent_card(advertised_url: str) -> AgentCard:
         supported_interfaces=[
             AgentInterface(url=advertised_url, protocol_binding="JSONRPC", protocol_version="1.0")
         ],
-        capabilities=AgentCapabilities(streaming=False, push_notifications=False),
+        capabilities=AgentCapabilities(streaming=True, push_notifications=False),
         default_input_modes=[INPUT_MODE],
         default_output_modes=[OUTPUT_MODE],
         skills=[

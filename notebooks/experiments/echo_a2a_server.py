@@ -1,3 +1,5 @@
+import asyncio
+
 import uvicorn
 from fastapi import FastAPI
 
@@ -10,28 +12,26 @@ from a2a.server.routes.agent_card_routes import (
 from a2a.server.routes.jsonrpc_routes import (
     create_jsonrpc_routes,
 )
-
 from a2a.server.request_handlers import DefaultRequestHandler
-from a2a.server.tasks import InMemoryTaskStore
-
+from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
 from a2a.server.agent_execution import (
     AgentExecutor,
     RequestContext,
 )
 from a2a.server.events import EventQueue
-from a2a.server.tasks import TaskUpdater
-from a2a.types import Part, Task, TaskStatus, TaskState
-
-
-
-
 from a2a.types import (
     AgentCard,
     AgentSkill,
     AgentCapabilities,
     AgentInterface,
+    Part,
+    Task,
+    TaskStatus,
+    TaskState,
 )
-from google.protobuf.json_format import MessageToJson
+
+from uuid import uuid4
+from a2a.types import Message, Role
 
 
 skill = AgentSkill(
@@ -60,7 +60,7 @@ agent_card = AgentCard(
         )
     ],
     capabilities=AgentCapabilities(
-        streaming=False,
+        streaming=True,
         push_notifications=False,
     ),
     default_input_modes=["text/plain"],
@@ -78,7 +78,6 @@ class EchoAgentExecutor(AgentExecutor):
     ) -> None:
 
         user_input = context.get_user_input()
-
         task = context.current_task
 
         if task is None:
@@ -92,6 +91,30 @@ class EchoAgentExecutor(AgentExecutor):
 
             await event_queue.enqueue_event(task)
 
+            updater = TaskUpdater(
+                event_queue,
+                task.id,
+                task.context_id,
+            )
+
+            await updater.start_work()
+
+            clarification = Message(
+                message_id=str(uuid4()),
+                task_id=task.id,
+                context_id=task.context_id,
+                role=Role.ROLE_AGENT,
+                parts=[
+                    Part(text="Where should backups be stored?")
+                ],
+            )
+
+            await updater.requires_input(
+                message=clarification
+            )
+
+            return
+
         updater = TaskUpdater(
             event_queue,
             task.id,
@@ -100,14 +123,18 @@ class EchoAgentExecutor(AgentExecutor):
 
         await updater.start_work()
 
-        result = f"Echo: {user_input}"
+        await asyncio.sleep(5)
 
         await updater.add_artifact(
-            parts=[Part(text=result)],
+            parts=[
+                Part(
+                    text=f"Backup destination confirmed: {user_input}"
+                )
+            ],
             name="echo-result",
         )
 
-        await updater.complete()
+        await updater.complete()    
 
     async def cancel(
         self,
