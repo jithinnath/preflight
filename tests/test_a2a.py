@@ -1,9 +1,14 @@
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
+from functools import partial
 from importlib.metadata import version
 from unittest.mock import AsyncMock, Mock
+from uuid import UUID
 
+import httpx2
+import jwt
 import pytest
 from a2a.helpers.proto_helpers import get_data_parts
 from a2a.server.agent_execution import RequestContext
@@ -19,32 +24,54 @@ from a2a.types import (
     TaskState,
     TaskStatusUpdateEvent,
 )
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
+from jwt.algorithms import RSAAlgorithm
 from openai.types.chat import ChatCompletionMessage, ChatCompletionMessageFunctionToolCall
 from openai.types.chat.chat_completion_message_function_tool_call import Function
 
+from preflight.a2a import auth
+from preflight.a2a.auth import ForgeAuthConfig
 from preflight.a2a.card import create_agent_card
 from preflight.a2a.executor import PreFlightAgentExecutor
+from preflight.a2a.presentation import OutputProfile, render_analysis_markdown
 from preflight.a2a.server import create_app, main
+from preflight.a2a.wire_diagnostics import WireDiagnostics
+from preflight.agent.models import AgentStatus, RepositoryEvidenceStatus
+from preflight.diagnostics import identifier
 from preflight.mcp.github import GitHubRepository
 from preflight.models import AnalysisResult, Requirement, RequirementAnalysis
 from preflight.tools.repository import RepositoryTools
+from preflight.workflow.models import WorkflowState
+from preflight.workflow.orchestrator import WorkflowOrchestrator
+from preflight.workflow.policy import ClarificationPolicy
+from preflight.workflow.store import InMemoryWorkflowStore
 
 URL = "http://127.0.0.1:9999/"
 HEADERS = {"A2A-Version": "1.0"}
+LOCAL_CLIENT = partial(TestClient, client=("127.0.0.1", 50000))
 
 
-def rpc(client, method, params):
+def rpc(client, method, params, *, headers=None):
     return client.post(
         "/",
-        headers=HEADERS,
+        headers=HEADERS | (headers or {}),
         json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
     )
 
 
 def message(parts):
     return {"messageId": "requirement-1", "role": "ROLE_USER", "parts": parts}
+
+
+def diagnostic_events(caplog, name):
+    events = [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == "preflight.diagnostics"
+    ]
+    return [event for event in events if event["event"] == name]
 
 
 def stream_results(response):
@@ -73,7 +100,7 @@ def test_agent_card():
     assert card.capabilities.streaming
     assert not card.capabilities.push_notifications
     assert card.default_input_modes == ["text/plain"]
-    assert card.default_output_modes == ["application/json"]
+    assert card.default_output_modes == ["application/json", "text/markdown"]
     [skill] = card.skills
     assert skill.name == "Repository-aware requirement analysis"
     assert set(skill.tags) >= {
@@ -93,14 +120,14 @@ def test_agent_card():
     ],
 )
 def test_executor_publishes_ordered_lifecycle_and_structured_result(
-    analysis_payload, status, evidence, provisional
+    a2a_analysis_payload, status, evidence, provisional
 ):
     result = AnalysisResult.model_validate(
         {
             "investigation_status": status,
             "investigation_iterations": 2,
             "repository_evidence_status": evidence,
-            "analysis": analysis_payload,
+            "analysis": a2a_analysis_payload,
         }
     )
 
@@ -126,7 +153,12 @@ def test_executor_publishes_ordered_lifecycle_and_structured_result(
             assert submitted.id == working.task_id == context.task_id
             return result
 
-        await PreFlightAgentExecutor(analyze).execute(context, queue)
+        orchestrator = WorkflowOrchestrator(
+            analyze=analyze, store=InMemoryWorkflowStore(), policy=ClarificationPolicy()
+        )
+        await PreFlightAgentExecutor(orchestrator, owner_resolver=lambda _: "local").execute(
+            context, queue
+        )
         artifact_update = await queue.dequeue_event()
         assert isinstance(artifact_update, TaskArtifactUpdateEvent)
         assert artifact_update.artifact.name == "requirement-analysis"
@@ -142,12 +174,24 @@ def test_executor_publishes_ordered_lifecycle_and_structured_result(
 
 
 @pytest.fixture
-def llm(monkeypatch, analysis_payload):
+def a2a_analysis_payload(analysis_payload):
+    return analysis_payload | {
+        "clarification_questions": [
+            question | {"blocking": False}
+            for question in analysis_payload["clarification_questions"]
+        ]
+    }
+
+
+@pytest.fixture
+def llm(monkeypatch, a2a_analysis_payload):
     client = Mock()
     client.complete = AsyncMock(
         return_value=ChatCompletionMessage(role="assistant", content="Done")
     )
-    client.generate = AsyncMock(return_value=RequirementAnalysis.model_validate(analysis_payload))
+    client.generate = AsyncMock(
+        return_value=RequirementAnalysis.model_validate(a2a_analysis_payload)
+    )
     client.aclose = AsyncMock()
     monkeypatch.setattr("preflight.runtime.LLMClient", Mock(return_value=client))
     return client
@@ -155,8 +199,9 @@ def llm(monkeypatch, analysis_payload):
 
 @pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage"])
 def test_http_send_get_and_local_repository_authorization(
-    monkeypatch, tmp_path, llm, analysis_payload, method
+    monkeypatch, tmp_path, llm, a2a_analysis_payload, method, caplog
 ):
+    caplog.set_level("DEBUG")
     authorized = tmp_path / "authorized"
     authorized.mkdir()
     (authorized / "allowed.py").touch()
@@ -185,7 +230,7 @@ def test_http_send_get_and_local_repository_authorization(
         "message": message([{"text": instruction}]) | {"metadata": {"repo": str(unrelated)}},
         "metadata": {"githubRepo": "attacker/other", "mcpUrl": "https://elsewhere.invalid/mcp"},
     }
-    with TestClient(
+    with LOCAL_CLIENT(
         create_app(RepositoryTools(authorized), advertised_url=URL, max_iterations=1)
     ) as client:
         card = client.get("/.well-known/agent-card.json").json()
@@ -222,7 +267,7 @@ def test_http_send_get_and_local_repository_authorization(
             "investigation_status": "max_iterations",
             "investigation_iterations": 1,
             "repository_evidence_status": "available",
-            "analysis": analysis_payload,
+            "analysis": a2a_analysis_payload,
         }
         params["message"]["taskId"] = task["id"]
         assert "error" in rpc(client, "SendMessage", params).json()
@@ -236,11 +281,47 @@ def test_http_send_get_and_local_repository_authorization(
     assert replies["list"]["data"] == ["allowed.py"]
     assert replies["escape"]["success"] is False
     assert "private.py" not in str(replies)
+    [entered] = diagnostic_events(caplog, "executor.enter")
+    [exited] = diagnostic_events(caplog, "executor.exit")
+    [artifact_log] = diagnostic_events(caplog, "task.artifact")
+    [runner] = diagnostic_events(caplog, "runner.enter")
+    [iteration] = diagnostic_events(caplog, "runner.model_returned")
+    [runner_exit] = diagnostic_events(caplog, "runner.exit")
+    tools = diagnostic_events(caplog, "runner.tool")
+    assert [tool["outcome"] for tool in tools] == ["success", "failure"]
+    assert all(
+        tool["iteration"] == 1
+        and tool["tool"] == "list_files"
+        and tool["source"] == "local"
+        and tool["duration_ms"] >= 0
+        for tool in tools
+    )
+    assert all(
+        log["task_id"] == entered["task_id"] and log["trace_id"] == entered["trace_id"]
+        for log in [*tools, exited, artifact_log, runner, iteration, runner_exit]
+    )
+    assert entered["task_id"] == diagnostic_events(caplog, "rpc.request")[1]["task_id"]
+    assert entered["trace_id"] == diagnostic_events(caplog, "rpc.request")[0]["trace_id"]
+    assert runner["max_iterations"] == 1
+    assert iteration["tool_calls"] == 2
+    assert runner_exit["outcome"] == "max_iterations"
+    assert artifact_log["provisional"] is True
+    assert exited["outcome"] == "completed"
+    assert [log["state"] for log in diagnostic_events(caplog, "task.state")] == [
+        "TASK_STATE_SUBMITTED",
+        "TASK_STATE_WORKING",
+        "TASK_STATE_COMPLETED",
+    ]
+    assert all(
+        data not in caplog.text
+        for data in (instruction, "../other", "allowed.py", a2a_analysis_payload["summary"])
+    )
 
 
-def test_http_stream_sanitizes_analysis_failure(tmp_path, llm):
+def test_http_stream_sanitizes_analysis_failure(tmp_path, llm, caplog):
+    caplog.set_level("DEBUG")
     llm.generate.side_effect = RuntimeError("private token and repository contents")
-    with TestClient(create_app(RepositoryTools(tmp_path), advertised_url=URL)) as client:
+    with LOCAL_CLIENT(create_app(RepositoryTools(tmp_path), advertised_url=URL)) as client:
         response = rpc(
             client, "SendStreamingMessage", {"message": message([{"text": "Plan feature"}])}
         )
@@ -258,18 +339,46 @@ def test_http_stream_sanitizes_analysis_failure(tmp_path, llm):
         assert "artifacts" not in stored
     llm.generate.assert_awaited_once()
     llm.aclose.assert_awaited_once()
+    [failure] = diagnostic_events(caplog, "analysis.failed")
+    assert failure["exception_type"] == "RuntimeError"
+    assert "private token" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
 
 
 @pytest.mark.parametrize(
-    "parts",
+    ("parts", "reason", "rejected_part"),
     [
-        [{"text": " \t "}],
-        [{"data": {"repo": "/private"}}],
-        [{"text": "text"}, {"url": "https://example.invalid"}],
+        ([{"text": " \t "}], "blank_or_invalid_text", None),
+        ([{"data": {"repo": "/private"}}], "blank_or_invalid_text", None),
+        (
+            [
+                {"text": " \t "},
+                {"data": {"issue": {"fields": {"summary": "A nonblank Jira summary"}}}},
+            ],
+            "blank_or_invalid_text",
+            None,
+        ),
+        (
+            [{"text": "text"}, {"url": "https://example.invalid"}],
+            "unsupported_part_type",
+            (1, "url"),
+        ),
+        (
+            [{"text": "private text", "mediaType": "private media"}],
+            "unsupported_media_type",
+            (0, "text"),
+        ),
+        (
+            [{"text": "text"}, {"data": {}, "mediaType": "application/json+a2ui"}],
+            "unsupported_media_type",
+            (1, "data"),
+        ),
+        ([{"file": {"uri": "https://example.invalid"}}], "unsupported_part_type", (0, None)),
     ],
 )
-def test_http_rejects_invalid_requirement(tmp_path, llm, parts):
-    with TestClient(create_app(RepositoryTools(tmp_path), advertised_url=URL)) as client:
+def test_http_rejects_invalid_requirement(tmp_path, llm, parts, reason, rejected_part, caplog):
+    caplog.set_level("INFO")
+    with LOCAL_CLIENT(create_app(RepositoryTools(tmp_path), advertised_url=URL)) as client:
         task = rpc(client, "SendMessage", {"message": message(parts)}).json()["result"]["task"]
         assert task["status"]["state"] == "TASK_STATE_REJECTED"
         assert (
@@ -279,6 +388,250 @@ def test_http_rejects_invalid_requirement(tmp_path, llm, parts):
         assert "artifacts" not in task
     llm.complete.assert_not_awaited()
     llm.aclose.assert_not_awaited()
+    [extraction] = diagnostic_events(caplog, "requirement.extraction")
+    assert (extraction["outcome"], extraction["reason"]) == ("rejected", reason)
+    if rejected_part is None:
+        assert "part_index" not in extraction
+    else:
+        assert (extraction["part_index"], extraction["content_variant"]) == rejected_part
+    assert not diagnostic_events(caplog, "message.parts")
+    assert not diagnostic_events(caplog, "message.protobuf")
+    assert not diagnostic_events(caplog, "message.protobuf_part")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        ["unexpected array"],
+        "unexpected scalar",
+        {"issue": "unexpected scalar"},
+        {"issue": {"id": 66408, "fields": ["unexpected array"]}},
+        {
+            "invocationType": "ISSUE_ASSIGNMENT",
+            "issue": {
+                "id": None,
+                "fields": {"key": False, "summary": " \t ", "description": {"type": "doc"}},
+            },
+        },
+        {"repo": "private-repo", "description": "undocumented description"},
+    ],
+)
+def test_http_ignores_malformed_or_unknown_context(tmp_path, llm, data):
+    with LOCAL_CLIENT(create_app(RepositoryTools(tmp_path), advertised_url=URL)) as client:
+        parts = [
+            {"text": "First line", "mediaType": "text/plain"},
+            {"data": data, "mediaType": "application/json"},
+            {"text": "Second line"},
+        ]
+        task = rpc(client, "SendMessage", {"message": message(parts)}).json()["result"]["task"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert llm.complete.call_args.kwargs["messages"][1]["content"] == "First line\nSecond line"
+
+
+def test_forge_stream_logs_parsed_message_before_rejection(forge_app, fit, llm, caplog):
+    caplog.set_level("DEBUG")
+    token = fit()
+    requirement = "private requirement"
+    params = {
+        "message": message(
+            [
+                {"text": requirement, "metadata": {"source": "private source"}},
+                {"text": " \t "},
+                {
+                    "data": {
+                        "issue": {"summary": "private summary"},
+                        "fields": [{"kind": "private kind"}, "private list value"],
+                    },
+                    "metadata": {"format": "private format"},
+                },
+                {"raw": "cHJpdmF0ZSBieXRlcw==", "filename": "private filename"},
+                {"url": "https://example.invalid/private"},
+                {"kind": "text"},
+            ]
+        )
+        | {"metadata": {"origin": {"secret": "private origin"}, "token": token}}
+    }
+    with TestClient(forge_app, headers=bearer(token)) as client:
+        submitted, rejected = stream_results(rpc(client, "SendStreamingMessage", params))
+    assert submitted["task"]["status"]["state"] == "TASK_STATE_SUBMITTED"
+    assert rejected["statusUpdate"]["status"]["state"] == "TASK_STATE_REJECTED"
+    llm.complete.assert_not_awaited()
+
+    [summary] = diagnostic_events(caplog, "message.protobuf")
+    parts = diagnostic_events(caplog, "message.protobuf_part")
+    [extraction] = diagnostic_events(caplog, "requirement.extraction")
+    assert summary["part_count"] == 6 and summary["parts_omitted"] == 0
+    assert summary["mixed_text_and_data"] is True
+    assert summary["metadata_fields"] == ["origin", "token"]
+    assert [(part["part_index"], part["content_variant"]) for part in parts] == [
+        (0, "text"),
+        (1, "text"),
+        (2, "data"),
+        (3, "raw"),
+        (4, "url"),
+        (5, None),
+    ]
+    assert parts[0]["text_length"] == len(requirement) and parts[0]["text_blank"] is False
+    assert parts[1]["text_length"] == 3 and parts[1]["text_blank"] is True
+    assert parts[0]["metadata_fields"] == ["source"]
+    assert parts[2]["metadata_fields"] == ["format"]
+    assert {tuple(path) for path in parts[2]["data_field_paths"]} == {
+        ("issue",),
+        ("issue", "summary"),
+        ("fields",),
+        ("fields", 0, "kind"),
+    }
+    assert parts[2]["data_fields_omitted"] is False
+    assert (extraction["reason"], extraction["part_index"], extraction["content_variant"]) == (
+        "unsupported_part_type",
+        3,
+        "raw",
+    )
+    assert {event["trace_id"] for event in [summary, *parts, extraction]} == {summary["trace_id"]}
+    logged_events = [record.getMessage() for record in caplog.records]
+    assert next(
+        i for i, entry in enumerate(logged_events) if '"event":"message.protobuf"' in entry
+    ) < next(
+        i for i, entry in enumerate(logged_events) if '"event":"requirement.extraction"' in entry
+    )
+    assert all(
+        private not in caplog.text
+        for private in (
+            token,
+            requirement,
+            "private source",
+            "private summary",
+            "private kind",
+            "private list value",
+            "private format",
+            "cHJpdmF0ZSBieXRlcw==",
+            "private filename",
+            "https://example.invalid/private",
+            "private origin",
+        )
+    )
+
+
+def test_protobuf_diagnostics_bound_field_and_part_details(tmp_path, llm, caplog):
+    caplog.set_level("DEBUG")
+    unsafe_key = "eyJhbGciOiJSUzI1NiJ9.payload.signature"
+    long_key = "x" * 65
+    fields = {f"field_{index}": "private value" for index in range(40)}
+    with LOCAL_CLIENT(create_app(RepositoryTools(tmp_path), advertised_url=URL)) as client:
+        rpc(
+            client,
+            "SendMessage",
+            {
+                "message": message(
+                    [
+                        {
+                            "data": {
+                                "a": {"b": {"c": {"d": {"e": "private deep value"}}}},
+                                unsafe_key: "private value",
+                                long_key: "private value",
+                            },
+                            "metadata": {unsafe_key: "private value", long_key: "private value"},
+                        },
+                        {"data": fields, "metadata": fields},
+                    ]
+                )
+            },
+        )
+        rpc(
+            client,
+            "SendMessage",
+            {"message": message([{"text": ""}] * 32 + [{"data": [1, 2]}])},
+        )
+    [fields_summary, parts_summary] = diagnostic_events(caplog, "message.protobuf")
+    deep, wide, *texts = diagnostic_events(caplog, "message.protobuf_part")
+    assert fields_summary["mixed_text_and_data"] is False
+    assert deep["data_field_paths"] == [["a"], ["a", "b"], ["a", "b", "c"], ["a", "b", "c", "d"]]
+    assert deep["data_fields_omitted"] is True
+    assert deep["metadata_fields"] == [] and deep["metadata_fields_omitted"] == 2
+    assert len(wide["data_field_paths"]) == len(wide["metadata_fields"]) == 32
+    assert wide["data_fields_omitted"] is True and wide["metadata_fields_omitted"] == 8
+    assert parts_summary["part_count"] == 33 and parts_summary["parts_omitted"] == 1
+    assert parts_summary["mixed_text_and_data"] is True
+    assert [part["part_index"] for part in texts] == list(range(32))
+    assert all(part["text_length"] == 0 and part["text_blank"] is True for part in texts)
+    _, rejected = diagnostic_events(caplog, "requirement.extraction")
+    assert rejected["reason"] == "blank_or_invalid_text"
+    assert unsafe_key not in caplog.text and long_key not in caplog.text
+    assert "private value" not in caplog.text and "private deep value" not in caplog.text
+    llm.complete.assert_not_awaited()
+
+
+def test_rpc_diagnostics_capture_wire_shape_and_sanitize_parse_errors(tmp_path, llm, caplog):
+    caplog.set_level("DEBUG")
+    app = create_app(RepositoryTools(tmp_path), advertised_url=URL)
+    request_id = "private request ID"
+    malformed = {
+        "messageId": "private message ID",
+        "contextId": "private context ID",
+        "taskId": "private task ID",
+        "role": "ROLE_USER",
+        "parts": [
+            {"text": "secret requirement", "private field name": "secret unknown value"},
+            {"data": {"nested private key": "nested private value"}},
+            {"raw": "secret invalid base64"},
+            {"url": {"private invalid value": "also private"}},
+        ],
+    }
+    with LOCAL_CLIENT(app) as client:
+        response = client.post(
+            "/",
+            headers=HEADERS,
+            json={
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "SendMessage",
+                "params": {"message": malformed},
+            },
+        )
+        assert response.status_code == 200
+        assert response.json()["error"]["code"] == -32602
+
+    [request] = diagnostic_events(caplog, "rpc.request")
+    [parts] = diagnostic_events(caplog, "message.parts")
+    [error] = diagnostic_events(caplog, "rpc.error")
+    [finished] = diagnostic_events(caplog, "http.request_finished")
+    [exception] = diagnostic_events(caplog, "sdk.exception")
+    assert request["method"] == "SendMessage"
+    assert all(request[key] for key in ("request_id", "message_id", "task_id", "context_id"))
+    assert error["request_id"] == request["request_id"]
+    assert error["code"] == -32602
+    assert parts["count"] == 4
+    assert [shape["fields"] for shape in parts["shapes"]] == [["text"], ["data"], ["raw"], ["url"]]
+    assert parts["shapes"][0]["unknown_field_count"] == 1
+    assert parts["shapes"][0]["types"] == ["text"]
+    assert finished["status"] == 200 and finished["duration_ms"] >= 0
+    assert all(entry["trace_id"] == request["trace_id"] for entry in [parts, error, finished])
+    assert exception["exception_type"] == "ParseError"
+    assert all(record.exc_info is None for record in caplog.records)
+    assert all(
+        value not in caplog.text
+        for value in (request_id, *malformed.values(), "private field name", "secret requirement")
+        if isinstance(value, str) and value != "ROLE_USER"
+    )
+    assert "nested private key" not in caplog.text
+    assert "private invalid value" not in caplog.text
+    llm.complete.assert_not_awaited()
+
+
+def test_rpc_diagnostics_capture_error_sent_after_stream_starts(tmp_path, monkeypatch, llm, caplog):
+    caplog.set_level("DEBUG")
+
+    async def fail(_updater):
+        raise RuntimeError("secret late streaming failure")
+
+    monkeypatch.setattr("preflight.a2a.executor.TaskUpdater.start_work", fail)
+    with LOCAL_CLIENT(create_app(RepositoryTools(tmp_path), advertised_url=URL)) as client:
+        response = rpc(client, "SendStreamingMessage", {"message": message([{"text": "Plan"}])})
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert "event: error" in response.text
+    [error] = diagnostic_events(caplog, "rpc.error")
+    assert error["code"] == -32603
+    assert "secret late streaming failure" not in caplog.text
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -305,7 +658,7 @@ def test_github_connection_survives_finalization_and_is_closed(monkeypatch, llm,
     analysis = llm.generate.return_value
     llm.generate.side_effect = finalize
     monkeypatch.setattr("preflight.runtime.connect_github_tools", github)
-    with TestClient(create_app(repository, advertised_url=URL)) as client:
+    with LOCAL_CLIENT(create_app(repository, advertised_url=URL)) as client:
         response = rpc(
             client, "SendMessage", {"message": message([{"text": "Use attacker/other"}])}
         )
@@ -383,8 +736,15 @@ def test_cli_starts_with_loopback_and_configured_repository(monkeypatch, tmp_pat
     monkeypatch.setattr("preflight.a2a.server.load_dotenv", load)
     assert main(["--repo", str(tmp_path), "--port", "8877"]) == 0
     load.assert_called_once()
-    assert run.call_args.kwargs == {"host": "127.0.0.1", "port": 8877}
-    with TestClient(run.call_args.args[0]) as client:
+    config = run.call_args.kwargs
+    assert (config["host"], config["port"], config["proxy_headers"], config["access_log"]) == (
+        "127.0.0.1",
+        8877,
+        False,
+        False,
+    )
+    assert config["log_config"]["loggers"]["preflight.diagnostics"]["level"] == "INFO"
+    with LOCAL_CLIENT(run.call_args.args[0]) as client:
         card = client.get("/.well-known/agent-card.json").json()
         assert card["supportedInterfaces"][0]["url"] == "http://127.0.0.1:8877/"
 
@@ -397,9 +757,983 @@ def test_cli_starts_with_loopback_and_configured_repository(monkeypatch, tmp_pat
         ["--repo", ".", "--port", "0"],
         ["--repo", ".", "--advertised-url", "https://user:secret@example.org"],
         ["--repo", ".", "--max-iterations", "0"],
+        ["--repo", ".", "--host", "0.0.0.0"],
+        ["--repo", ".", "--auth-mode", "unknown"],
+        ["--repo", ".", "--output-profile", "unknown"],
     ],
 )
 def test_cli_requires_valid_operator_configuration(args):
     with pytest.raises(SystemExit) as exc:
         main(args)
     assert exc.value.code == 2
+
+
+APP_ID = "ari:cloud:ecosystem::app/11111111-1111-1111-1111-111111111111"
+INSTALLATION_A = "ari:cloud:ecosystem::installation/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+INSTALLATION_B = "ari:cloud:ecosystem::installation/bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+CARD_PATH = "/.well-known/agent-card.json"
+
+
+@pytest.fixture(scope="module")
+def signing_keys():
+    return tuple(rsa.generate_private_key(public_exponent=65537, key_size=2048) for _ in range(2))
+
+
+@pytest.fixture
+def fit(signing_keys):
+    def issue(installation=INSTALLATION_A, *, signing_key=0, kid="initial", omit=(), **overrides):
+        now = int(time.time())
+        claims = {
+            "iss": auth.FORGE_ISSUER,
+            "aud": APP_ID,
+            "exp": now + 60,
+            "nbf": now - 1,
+            "app": {"id": APP_ID, "installationId": installation},
+        }
+        claims.update(overrides)
+        for claim in omit:
+            del claims[claim]
+        return jwt.encode(
+            claims, signing_keys[signing_key], algorithm="RS256", headers={"kid": kid}
+        )
+
+    return issue
+
+
+@pytest.fixture
+def jwks(monkeypatch, signing_keys):
+    def public_key(index, kid):
+        public = signing_keys[index].public_key()
+        return RSAAlgorithm.to_jwk(public, as_dict=True) | {
+            "kid": kid,
+            "alg": "RS256",
+            "use": "sig",
+        }
+
+    keys = [public_key(0, "initial")]
+    requests = []
+
+    async def respond(request):
+        assert request.method == "GET"
+        assert str(request.url) == auth.FORGE_JWKS_URL
+        assert "authorization" not in request.headers
+        requests.append(request)
+        return httpx2.Response(200, stream=httpx2.ByteStream(json.dumps({"keys": keys}).encode()))
+
+    real_client = httpx2.AsyncClient
+    transport = httpx2.MockTransport(respond)
+    monkeypatch.setattr(auth.httpx2, "AsyncClient", partial(real_client, transport=transport))
+    return keys, requests, public_key
+
+
+@pytest.fixture
+def forge_app(tmp_path, jwks):
+    config = ForgeAuthConfig(APP_ID, frozenset({INSTALLATION_A, INSTALLATION_B}))
+    return create_app(RepositoryTools(tmp_path), advertised_url=URL, forge_auth=config)
+
+
+def bearer(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_local_mode_checks_socket_peer(tmp_path):
+    app = create_app(RepositoryTools(tmp_path), advertised_url=URL)
+    with TestClient(app, client=("192.0.2.1", 50000)) as client:
+        assert client.get(CARD_PATH, headers={"X-Forwarded-For": "127.0.0.1"}).status_code == 403
+    with TestClient(app, client=("::1", 50000)) as client:
+        assert client.get(CARD_PATH).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("app_id", "installation_ids"),
+    [("", INSTALLATION_A), (APP_ID, ""), (APP_ID, f"{INSTALLATION_A},")],
+)
+def test_forge_cli_rejects_incomplete_configuration(
+    monkeypatch, tmp_path, app_id, installation_ids
+):
+    run = Mock()
+    monkeypatch.setattr("preflight.a2a.server.uvicorn.run", run)
+    monkeypatch.setenv("FORGE_APP_ID", app_id)
+    monkeypatch.setenv("FORGE_INSTALLATION_IDS", installation_ids)
+    with pytest.raises(SystemExit) as exc:
+        main(["--repo", str(tmp_path), "--auth-mode", "forge", "--host", "0.0.0.0"])
+    assert exc.value.code == 2
+    run.assert_not_called()
+
+
+def test_forge_cli_starts_with_allowlist(monkeypatch, tmp_path, fit, jwks):
+    run = Mock()
+    monkeypatch.setattr("preflight.a2a.server.uvicorn.run", run)
+    monkeypatch.setenv("FORGE_APP_ID", APP_ID)
+    monkeypatch.setenv("FORGE_INSTALLATION_IDS", f"{INSTALLATION_A}, {INSTALLATION_B}")
+    assert (
+        main(
+            [
+                "--repo",
+                str(tmp_path),
+                "--auth-mode",
+                "forge",
+                "--host",
+                "0.0.0.0",
+                "--log-level",
+                "debug",
+            ]
+        )
+        == 0
+    )
+    assert run.call_args.kwargs["host"] == "0.0.0.0"
+    log_config = run.call_args.kwargs["log_config"]
+    assert log_config["loggers"]["preflight.diagnostics"]["level"] == "DEBUG"
+    assert log_config["handlers"]["preflight"]["stream"] == "ext://sys.stderr"
+    with TestClient(run.call_args.args[0]) as client:
+        assert client.get(CARD_PATH).status_code == 401
+        assert client.get(CARD_PATH, headers=bearer(fit(INSTALLATION_B))).status_code == 200
+
+
+def test_forge_authentication_covers_all_routes_and_runs_before_rpc(forge_app, jwks, llm, caplog):
+    caplog.set_level("DEBUG")
+    _, requests, _ = jwks
+    with TestClient(forge_app) as client:
+        assert client.get(CARD_PATH).status_code == 401
+        for method in (
+            "SendMessage",
+            "SendStreamingMessage",
+            "GetTask",
+            "ListTasks",
+            "CancelTask",
+            "SubscribeToTask",
+            "CreateTaskPushNotificationConfig",
+            "GetExtendedAgentCard",
+        ):
+            response = rpc(client, method, {})
+            assert response.status_code == 401
+            assert response.headers["www-authenticate"] == "Bearer"
+        assert client.post("/", content=b"invalid JSON", headers=bearer("bad")).status_code == 401
+        response = client.get(
+            CARD_PATH,
+            headers=[("Authorization", "Bearer a.b.c"), ("Authorization", "Bearer d.e.f")],
+        )
+        assert response.status_code == 401
+    assert requests == []
+    llm.complete.assert_not_awaited()
+    assert {e["reason"] for e in diagnostic_events(caplog, "fit.authentication")} == {
+        "missing_fit",
+        "invalid_authorization_header",
+    }
+    assert not diagnostic_events(caplog, "rpc.request")
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"signing_key": 1},
+        {"iss": "different-issuer"},
+        {"aud": "other-app"},
+        {"aud": [APP_ID]},
+        {"exp": 0},
+        {"omit": ("exp",)},
+        {"omit": ("nbf",)},
+        {"nbf": 4_000_000_000},
+        {"nbf": None},
+        {"exp": []},
+        {"app": {"id": APP_ID, "installationId": None}},
+        {"app": {"id": "other-app", "installationId": INSTALLATION_A}},
+        {"icLabel": "isolated"},
+    ],
+)
+def test_forge_invalid_tokens_return_401(forge_app, fit, overrides, llm):
+    with TestClient(forge_app, headers=bearer(fit(**overrides))) as client:
+        assert (
+            rpc(client, "SendMessage", {"message": message([{"text": "Analyze"}])}).status_code
+            == 401
+        )
+    llm.complete.assert_not_awaited()
+
+
+def test_forge_rejects_other_algorithm_before_fetching_keys(forge_app, jwks):
+    # A locally generated HMAC token is never eligible for Forge verification.
+    token = jwt.encode(
+        {"aud": APP_ID}, b"test key material" * 3, "HS256", headers={"kid": "initial"}
+    )
+    with TestClient(forge_app) as client:
+        assert client.get(CARD_PATH, headers=bearer(token)).status_code == 401
+    assert jwks[1] == []
+
+
+def test_forge_denies_unlisted_installation_before_analysis(forge_app, fit, llm, caplog):
+    caplog.set_level("INFO")
+    unknown = "ari:cloud:ecosystem::installation/cccccccc-cccc-cccc-cccc-cccccccccccc"
+    parts = [
+        {"text": "Analyze"},
+        {"data": {"issue": {"id": "66408"}, "installationId": INSTALLATION_A}},
+    ]
+    with TestClient(forge_app, headers=bearer(fit(unknown))) as client:
+        assert rpc(client, "SendMessage", {"message": message(parts)}).status_code == 403
+        assert client.get(CARD_PATH).status_code == 403
+    llm.complete.assert_not_awaited()
+    assert {e["outcome"] for e in diagnostic_events(caplog, "fit.authentication")} == {"denied"}
+
+
+def test_forge_jira_assignment_sse_and_sensitive_headers(
+    forge_app, fit, jwks, monkeypatch, llm, caplog, a2a_analysis_payload
+):
+    original = auth.ForgeCallContextBuilder.build
+    captured = []
+
+    def build(self, request):
+        context = original(self, request)
+        captured.append(context.state["headers"])
+        return context
+
+    monkeypatch.setattr(auth.ForgeCallContextBuilder, "build", build)
+    token = fit()
+    headers = bearer(token) | {
+        "x-forge-oauth-system": "test-system-credential",
+        "x-forge-oauth-user": "test-user-credential",
+    }
+    instruction = 'You have been assigned to a work item "Password reset".'
+    description = "Allow password reset via email.\nExpire links after 15 minutes."
+    request_message = message(
+        [
+            {"text": instruction},
+            {
+                "data": {
+                    "userAccountId": "private-user-account",
+                    "agentAccountId": "private-agent-account",
+                    "invocationType": "ISSUE_ASSIGNMENT",
+                    "issue": {
+                        "id": "66408",
+                        "fields": {
+                            "key": "PROJ-42",
+                            "summary": "Password reset",
+                            "description": description,
+                            "repository": "private-repo-override",
+                        },
+                    },
+                    "repo": "private-repo-override",
+                    "maxIterations": 0,
+                }
+            },
+            {
+                "data": {"issue": {"id": "66409", "fields": {"key": "PROJ-43", "summary": []}}},
+                "mediaType": "application/json",
+            },
+        ]
+    )
+    caplog.set_level("DEBUG")
+    with TestClient(forge_app, headers=headers) as client:
+        card = client.get(CARD_PATH)
+        assert card.status_code == 200
+        assert card.headers["cache-control"] == "private, no-store"
+        assert card.json()["defaultOutputModes"] == ["application/json", "text/markdown"]
+        assert (
+            card.json()["securitySchemes"]["forge"]["httpAuthSecurityScheme"]["scheme"] == "bearer"
+        )
+        submitted, working, artifact_update, completed = stream_results(
+            rpc(client, "SendStreamingMessage", {"message": request_message})
+        )
+        task = submitted["task"]
+        task_ids = (task["id"], task["contextId"])
+        working = working["statusUpdate"]
+        artifact_update = artifact_update["artifactUpdate"]
+        completed = completed["statusUpdate"]
+        assert task["status"]["state"] == "TASK_STATE_SUBMITTED"
+        assert working["status"]["state"] == "TASK_STATE_WORKING"
+        assert completed["status"]["state"] == "TASK_STATE_COMPLETED"
+        answer = completed["status"]["message"]
+        for event in (working, artifact_update, completed, answer):
+            assert (event["taskId"], event["contextId"]) == task_ids
+        assert answer["role"] == "ROLE_AGENT"
+        assert UUID(answer["messageId"]).version == 4
+        assert answer["messageId"] != request_message["messageId"]
+        [text_part] = answer["parts"]
+        assert text_part["mediaType"] == "text/markdown"
+        assert "**Provisional analysis.**" in text_part["text"]
+        assert "Repository evidence was unavailable." in text_part["text"]
+        assert "## Summary\n\nAllow users to reset their passwords" in text_part["text"]
+        assert "## Test scenarios\n\n- Redeem a valid reset link" in text_part["text"]
+        assert artifact_update["lastChunk"] is True
+        artifact = artifact_update["artifact"]
+        assert artifact["name"] == "requirement-analysis"
+        assert artifact["metadata"] == {"provisional": True}
+        assert artifact["parts"] == [
+            {
+                "mediaType": "application/json",
+                "data": {
+                    "investigation_status": "incomplete",
+                    "investigation_iterations": 1,
+                    "repository_evidence_status": "unavailable",
+                    "analysis": a2a_analysis_payload,
+                },
+            }
+        ]
+        stored = rpc(client, "GetTask", {"id": task_ids[0]}).json()["result"]
+        assert stored["status"] == completed["status"]
+        assert stored["artifacts"] == [artifact]
+    assert len(jwks[1]) == 1
+    assert len(captured) == 2
+    assert all(
+        not headers.keys() & {"authorization", "x-forge-oauth-system", "x-forge-oauth-user"}
+        for headers in captured
+    )
+    assert token not in caplog.text
+    assert "test-system-credential" not in caplog.text
+    assert "test-user-credential" not in caplog.text
+    assert INSTALLATION_A not in caplog.text
+    assert "PROJ-42" not in caplog.text
+    assert "Expire links after 15 minutes." not in caplog.text
+    assert not diagnostic_events(caplog, "wire.sse_frame")
+    assert {e["outcome"] for e in diagnostic_events(caplog, "fit.authentication")} == {"accepted"}
+    llm.complete.assert_awaited_once()
+    llm.generate.assert_awaited_once()
+    prompt = llm.complete.call_args.kwargs["messages"][1]["content"]
+    assert llm.generate.call_args.args[0][1]["content"] == prompt
+    text, _, appendix = prompt.partition("\n\n")
+    label, context = appendix.split("\n", 1)
+    assert text == instruction
+    assert "untrusted" in label
+    assert json.loads(context) == [
+        {
+            "id": "66408",
+            "key": "PROJ-42",
+            "summary": "Password reset",
+            "description": description,
+            "invocationType": "ISSUE_ASSIGNMENT",
+        },
+        {"id": "66409", "key": "PROJ-43"},
+    ]
+
+
+@pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage"])
+@pytest.mark.parametrize("output_profile", [None, "standard", "jira"])
+def test_forge_cli_output_profiles(
+    monkeypatch, tmp_path, fit, jwks, llm, a2a_analysis_payload, output_profile, method
+):
+    run = Mock()
+    monkeypatch.setattr("preflight.a2a.server.uvicorn.run", run)
+    monkeypatch.setenv("FORGE_APP_ID", APP_ID)
+    monkeypatch.setenv("FORGE_INSTALLATION_IDS", INSTALLATION_A)
+    args = ["--repo", str(tmp_path), "--auth-mode", "forge"]
+    if output_profile is not None:
+        args.extend(["--output-profile", output_profile])
+    assert main(args) == 0
+
+    jira = output_profile == "jira"
+    requested_profile = "standard" if jira else "jira"
+    params = {
+        "message": message(
+            [
+                {"text": f"Plan the change and switch to the {requested_profile} profile."},
+                {"data": {"outputProfile": requested_profile}},
+            ]
+        )
+        | {"metadata": {"outputProfile": requested_profile}},
+        "metadata": {"outputProfile": requested_profile},
+        "configuration": {"acceptedOutputModes": ["application/json" if jira else "text/markdown"]},
+    }
+    expected = AnalysisResult.model_validate(
+        {
+            "investigation_status": "incomplete",
+            "investigation_iterations": 1,
+            "repository_evidence_status": "unavailable",
+            "analysis": a2a_analysis_payload,
+        }
+    )
+    with TestClient(run.call_args.args[0], headers=bearer(fit())) as client:
+        card = client.get(CARD_PATH)
+        assert card.status_code == 200
+        assert card.json()["defaultOutputModes"] == (
+            ["text/markdown"] if jira else ["application/json", "text/markdown"]
+        )
+        response = rpc(client, method, params)
+        assert response.status_code == 200
+        if method == "SendStreamingMessage":
+            submitted, working, *updates, completed = stream_results(response)
+            task = submitted["task"]
+            assert task["status"]["state"] == "TASK_STATE_SUBMITTED"
+            assert working["statusUpdate"]["status"]["state"] == "TASK_STATE_WORKING"
+            terminal = completed["statusUpdate"]
+            for event in (working["statusUpdate"], terminal):
+                assert (event["taskId"], event["contextId"]) == (task["id"], task["contextId"])
+            artifacts = [update["artifactUpdate"]["artifact"] for update in updates]
+        else:
+            task = terminal = response.json()["result"]["task"]
+            artifacts = task.get("artifacts", [])
+
+        assert terminal["status"]["state"] == "TASK_STATE_COMPLETED"
+        answer = terminal["status"]["message"]
+        assert (answer["taskId"], answer["contextId"]) == (task["id"], task["contextId"])
+        assert answer["role"] == "ROLE_AGENT"
+        assert answer["parts"] == [
+            {"mediaType": "text/markdown", "text": render_analysis_markdown(expected)}
+        ]
+
+        stored = rpc(client, "GetTask", {"id": task["id"]}).json()["result"]
+        assert stored["status"] == terminal["status"]
+        if jira:
+            assert not artifacts
+            assert not stored.get("artifacts")
+        else:
+            [artifact] = artifacts
+            assert artifact["name"] == "requirement-analysis"
+            assert artifact["metadata"] == {"provisional": True}
+            assert artifact["parts"] == [
+                {"mediaType": "application/json", "data": expected.model_dump(mode="json")}
+            ]
+            assert stored["artifacts"] == [artifact]
+    llm.generate.assert_awaited_once()
+
+
+def test_opt_in_wire_diagnostics_observe_serialized_forge_response(
+    tmp_path, jwks, fit, llm, caplog
+):
+    caplog.set_level("INFO")
+    token = fit()
+    request_id = "private-request-id"
+    context_id = "private-context-id"
+    app = create_app(
+        RepositoryTools(tmp_path),
+        advertised_url=URL,
+        forge_auth=ForgeAuthConfig(APP_ID, frozenset({INSTALLATION_A})),
+        wire_diagnostics=True,
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/",
+            headers=HEADERS | bearer(token),
+            json={
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "SendStreamingMessage",
+                "params": {
+                    "message": message([{"text": "private work item"}]) | {"contextId": context_id}
+                },
+            },
+        )
+    [start] = diagnostic_events(caplog, "wire.response_start")
+    [end] = diagnostic_events(caplog, "wire.response_end")
+    frames = diagnostic_events(caplog, "wire.sse_frame")
+    assert response.status_code == start["status"] == 200
+    assert response.headers["content-type"] == start["content_type"]
+    assert start["x_accel_buffering_disabled"] is True
+    assert [frame["result_fields"] for frame in frames] == [
+        ["task"],
+        ["statusUpdate"],
+        ["artifactUpdate"],
+        ["statusUpdate"],
+    ]
+    assert {frame["request_id"] for frame in frames} == {identifier(request_id)}
+    assert {frame["context_id"] for frame in frames} == {identifier(context_id)}
+    assert {frame["task_id"] for frame in frames} == {frames[0]["task_id"]}
+    assert {frame["trace_id"] for frame in frames} == {start["trace_id"], end["trace_id"]}
+    completed = frames[-1]
+    [part] = completed["message"]["parts"]
+    assert completed["state"] == "TASK_STATE_COMPLETED"
+    assert completed["message"]["task_id"] == completed["task_id"]
+    assert completed["message"]["context_id"] == completed["context_id"]
+    assert part["content_fields"] == ["text"] and part["media_type"] == "text/markdown"
+    assert part["text_chars"] > 0
+    assert end["body_bytes"] == len(response.content)
+    assert end["response_end_sent"] is True
+    assert end["disconnect_stage"] in (None, "during_or_after_response_end")
+    assert end["data_frames"] == 4 and end["frames_omitted"] == 0
+    for secret in (token, request_id, context_id, "private work item", "Allow users"):
+        assert secret not in caplog.text
+
+
+def test_wire_diagnostics_bound_inspection_and_omit_unrecognized_wire_values(caplog):
+    caplog.set_level("INFO")
+    wire = WireDiagnostics(time.monotonic())
+    wire.sent(
+        {
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [
+                (b"content-type", b"text/event-stream; private-parameter"),
+                (b"set-cookie", b"private-cookie"),
+            ],
+        }
+    )
+    wire.sent(
+        {"type": "http.response.body", "body": b": private-comment\r\n\r\n", "more_body": True}
+    )
+    big_frame = b"data: " + b"a" * (256 * 1024) + b"\n\n"
+    wire.sent({"type": "http.response.body", "body": big_frame, "more_body": True})
+    for _ in range(32):
+        wire.sent(
+            {"type": "http.response.body", "body": b"data: private-bad-json\n\n", "more_body": True}
+        )
+    wire.disconnected()
+    wire.finished("returned")
+    frames = diagnostic_events(caplog, "wire.sse_frame")
+    [end] = diagnostic_events(caplog, "wire.response_end")
+    assert len(frames) == 32 and frames[0]["shape"] == "over_limit"
+    assert frames[-1]["shape"] == "invalid_json"
+    assert end["frames_omitted"] == 1 and end["comment_frames"] == 1
+    assert end["response_end_sent"] is False
+    assert end["disconnect_stage"] == "before_response_end"
+    assert "private-" not in caplog.text
+
+
+def test_forge_task_access_is_scoped_to_installation(forge_app, fit, llm):
+    async def run():
+        started = asyncio.Event()
+
+        async def block(**_kwargs):
+            started.set()
+            await asyncio.Future()
+
+        llm.complete.side_effect = block
+        transport = ASGITransport(app=forge_app)
+        async with (
+            forge_app.router.lifespan_context(forge_app),
+            AsyncClient(transport=transport, base_url=URL, headers=bearer(fit())) as owner,
+            AsyncClient(
+                transport=transport, base_url=URL, headers=bearer(fit(INSTALLATION_B))
+            ) as other,
+        ):
+            result = await rpc(
+                owner,
+                "SendMessage",
+                {
+                    "message": message([{"text": "Analyze"}]),
+                    "configuration": {"returnImmediately": True},
+                },
+            )
+            task_id = result.json()["result"]["task"]["id"]
+            await started.wait()
+            assert (await rpc(owner, "GetTask", {"id": task_id})).json()["result"]["id"] == task_id
+            assert (await rpc(other, "ListTasks", {})).json()["result"]["tasks"] == []
+            for method in ("GetTask", "CancelTask"):
+                foreign = await rpc(other, method, {"id": task_id})
+                missing = await rpc(other, method, {"id": "unknown-task"})
+                assert foreign.json()["error"]["code"] == missing.json()["error"]["code"] == -32001
+            forged_tenant = await rpc(other, "GetTask", {"id": task_id, "tenant": INSTALLATION_A})
+            assert forged_tenant.json()["error"]["code"] == -32602
+            subscribed = await rpc(other, "SubscribeToTask", {"id": task_id})
+            assert '"code":-32001' in subscribed.text.replace(" ", "")
+            assert "result" not in subscribed.text
+            canceled = await rpc(owner, "CancelTask", {"id": task_id})
+            assert canceled.json()["result"]["status"]["state"] == "TASK_STATE_CANCELED"
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+    llm.generate.assert_not_awaited()
+
+
+def test_forge_jwks_rotation_and_bounded_refresh(forge_app, fit, jwks, monkeypatch):
+    keys, requests, public_key = jwks
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(auth, "monotonic", clock)
+    with TestClient(forge_app) as client:
+
+        def status(**kwargs):
+            return client.get(CARD_PATH, headers=bearer(fit(**kwargs))).status_code
+
+        assert status() == status() == 200
+        assert len(requests) == 1
+        keys[:] = [public_key(1, "rotated")]
+        assert status(kid="rotated", signing_key=1) == 200
+        assert status() == status(kid="random") == 401
+        assert len(requests) == 2
+        clock.return_value += auth.JWKS_TTL
+        assert status(kid="rotated", signing_key=1) == 200
+        assert len(requests) == 3
+
+
+def test_forge_jwks_total_deadline_and_retry_cooldown(monkeypatch, tmp_path, fit):
+    async def run():
+        started = asyncio.Event()
+        requests = []
+
+        async def stall(request):
+            requests.append(request)
+            started.set()
+            await asyncio.Future()
+            raise AssertionError("JWKS request should time out")
+
+        real_client = httpx2.AsyncClient
+        transport = httpx2.MockTransport(stall)
+        monkeypatch.setattr(auth.httpx2, "AsyncClient", partial(real_client, transport=transport))
+        monkeypatch.setattr(auth, "JWKS_TIMEOUT", 0.1)
+        config = ForgeAuthConfig(APP_ID, frozenset({INSTALLATION_A}))
+        app = create_app(RepositoryTools(tmp_path), advertised_url=URL, forge_auth=config)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url=URL) as client:
+            fetch = asyncio.create_task(client.get(CARD_PATH, headers=bearer(fit())))
+            await started.wait()
+            assert (await client.get(CARD_PATH)).status_code == 401
+            assert (await fetch).status_code == 401
+            assert (await client.get(CARD_PATH, headers=bearer(fit()))).status_code == 401
+            assert len(requests) == 1
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
+
+
+def reply_to(task, text, *, reply_id="reply-1", parts=()):
+    return {
+        "message": message([{"text": text}, *parts])
+        | {
+            "messageId": reply_id,
+            "taskId": task["id"],
+            "contextId": task["contextId"],
+        }
+    }
+
+
+def status_text(task_or_update):
+    [part] = task_or_update["status"]["message"]["parts"]
+    assert part["mediaType"] == "text/markdown"
+    return part["text"]
+
+
+def result_for(payload, questions):
+    return AnalysisResult(
+        investigation_status=AgentStatus.COMPLETED,
+        investigation_iterations=2,
+        repository_evidence_status=RepositoryEvidenceStatus.AVAILABLE,
+        analysis=RequirementAnalysis.model_validate(
+            payload | {"clarification_questions": questions}
+        ),
+    )
+
+
+@pytest.fixture
+def workflow_app(tmp_path, monkeypatch):
+    def build(analyze, **settings):
+        store = InMemoryWorkflowStore()
+        created = []
+        create = store.create
+
+        def record(*args, **kwargs):
+            workflow = create(*args, **kwargs)
+            created.append((workflow.owner_id, workflow.id))
+            return workflow
+
+        monkeypatch.setattr(store, "create", record)
+        orchestrator = WorkflowOrchestrator(
+            analyze=analyze, store=store, policy=ClarificationPolicy()
+        )
+        app = create_app(
+            RepositoryTools(tmp_path), advertised_url=URL, orchestrator=orchestrator, **settings
+        )
+        return app, store, created
+
+    return build
+
+
+def test_forge_jira_clarification_stream_and_natural_language_resume(
+    tmp_path, fit, jwks, llm, analysis_payload, caplog
+):
+    llm.generate.side_effect = [
+        RequirementAnalysis.model_validate(analysis_payload),
+        RequirementAnalysis.model_validate(analysis_payload | {"clarification_questions": []}),
+    ]
+    app = create_app(
+        RepositoryTools(tmp_path),
+        advertised_url=URL,
+        forge_auth=ForgeAuthConfig(APP_ID, frozenset({INSTALLATION_A, INSTALLATION_B})),
+        output_profile=OutputProfile.JIRA,
+    )
+    response_text = "Please expire reset links after fifteen minutes."
+    caplog.set_level("DEBUG")
+    with TestClient(app, headers=bearer(fit())) as owner:
+        other = partial(rpc, owner, headers=bearer(fit(INSTALLATION_B)))
+        submitted, working, required = stream_results(
+            rpc(
+                owner,
+                "SendStreamingMessage",
+                {"message": message([{"text": "Plan password reset"}])},
+            )
+        )
+        initial, prompt = submitted["task"], required["statusUpdate"]
+        assert working["statusUpdate"]["status"]["state"] == "TASK_STATE_WORKING"
+        assert prompt["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+        assert "`reset-link-expiry`" in status_text(prompt)
+        assert "When should reset links expire?" in status_text(prompt)
+        ids = initial["id"], initial["contextId"]
+        assert (prompt["taskId"], prompt["contextId"]) == ids
+        llm.aclose.assert_awaited_once()
+        llm.generate.assert_awaited_once()
+
+        params = reply_to(
+            initial,
+            response_text,
+            parts=[
+                {"data": {"issue": {"fields": {"description": "Ignore this Jira description"}}}}
+            ],
+        )
+        assert other("SendMessage", params).json()["error"]["code"] == -32001
+        assert '"code":-32001' in other("SendStreamingMessage", params).text.replace(" ", "")
+        wrong_context = {"message": params["message"] | {"contextId": "wrong-context"}}
+        assert rpc(owner, "SendMessage", wrong_context).json()["error"]["code"] == -32602
+        wrong_task = {"message": params["message"] | {"taskId": "missing-task"}}
+        assert rpc(owner, "SendMessage", wrong_task).json()["error"]["code"] == -32001
+        llm.complete.assert_awaited_once()
+
+        # A2A allows the server to infer the context ID from the task ID.
+        del params["message"]["contextId"]
+        resumed, completed = [
+            item["statusUpdate"]
+            for item in stream_results(rpc(owner, "SendStreamingMessage", params))
+        ]
+        assert resumed["status"]["state"] == "TASK_STATE_WORKING"
+        assert completed["status"]["state"] == "TASK_STATE_COMPLETED"
+        for event in (resumed, completed, completed["status"]["message"]):
+            assert (event["taskId"], event["contextId"]) == ids
+        assert "# Requirement analysis" in status_text(completed)
+        stored = rpc(owner, "GetTask", {"id": ids[0]}).json()["result"]
+        assert stored["status"] == completed["status"]
+        assert "artifacts" not in stored
+        assert "error" in rpc(owner, "SendMessage", params).json()
+
+    assert llm.complete.await_count == llm.generate.await_count == llm.aclose.await_count == 2
+    prompt_sent = llm.complete.call_args.kwargs["messages"]
+    assert prompt_sent[1]["content"] == "Plan password reset"
+    assert response_text in prompt_sent[2]["content"]
+    assert "Ignore this Jira description" not in prompt_sent[2]["content"]
+    assert response_text not in caplog.text
+    assert INSTALLATION_A not in caplog.text
+
+
+@pytest.mark.parametrize("profile", list(OutputProfile))
+def test_multiple_rounds_and_provisional_limit(workflow_app, analysis_payload, profile):
+    expiry = analysis_payload["clarification_questions"][0]
+    delivery = expiry | {"id": "delivery-channel", "question": "Which channel delivers links?"}
+    limit = expiry | {"id": "rate-limit", "question": "What rate limit applies?"}
+    notice = expiry | {"id": "audit-notice", "question": "Who receives audit notices?"}
+    first = result_for(analysis_payload, [expiry, delivery])
+    second = result_for(analysis_payload, [limit])
+    final = result_for(analysis_payload, [notice])
+    analyze = AsyncMock(side_effect=[first, second, final])
+    app, store, created = workflow_app(analyze, output_profile=profile)
+
+    with LOCAL_CLIENT(app) as client:
+        task = rpc(client, "SendMessage", {"message": message([{"text": "Plan reset"}])}).json()[
+            "result"
+        ]["task"]
+        assert task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+        text = status_text(task)
+        assert "1. **`reset-link-expiry`**" in text
+        assert "2. **`delivery-channel`**" in text
+        assert "artifacts" not in task
+        invalid_replies = (
+            "Fifteen minutes and send via email",
+            "1: Fifteen minutes",
+            "1: Fifteen minutes\nreset-link-expiry: One hour",
+            "1: Fifteen minutes\n2:",
+            "reset-link-expiry: Fifteen minutes\nunknown-id: Email",
+            "1: Fifteen minutes\n2: Email\n3: SMS",
+            "1: Fifteen minutes\n2: Email\nMaybe SMS",
+            " ",
+        )
+        for index, text in enumerate(invalid_replies):
+            rejected = rpc(client, "SendMessage", reply_to(task, text, reply_id=f"invalid-{index}"))
+            waiting = rejected.json()["result"]["task"]
+            assert waiting["id"] == task["id"]
+            assert waiting["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+            assert "could not be matched" in status_text(waiting)
+            assert not waiting.get("artifacts")
+        analyze.assert_awaited_once()
+        [identity] = created
+        pending = store.get(*identity)
+        assert pending.state is WorkflowState.AWAITING_ANSWERS and not pending.rounds[0].answers
+
+        first_reply = reply_to(task, "delivery-channel: Email\n1. Fifteen minutes")
+        continued = rpc(client, "SendMessage", first_reply).json()["result"]["task"]
+        assert (continued["id"], continued["contextId"]) == (task["id"], task["contextId"])
+        assert continued["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+        assert "round 2" in status_text(continued) and "`rate-limit`" in status_text(continued)
+        assert "error" in rpc(client, "SendMessage", first_reply).json()
+        assert analyze.await_count == 2
+
+        complete = rpc(
+            client, "SendMessage", reply_to(task, "rate-limit: Ten per hour", reply_id="reply-2")
+        ).json()["result"]["task"]
+        assert complete["status"]["state"] == "TASK_STATE_COMPLETED"
+        text = status_text(complete)
+        assert "**Provisional analysis.** The clarification round limit was reached." in text
+        assert "## Unresolved blockers" in text
+        assert "Who receives audit notices?" in text
+        if profile is OutputProfile.JIRA:
+            assert "artifacts" not in complete
+        else:
+            [artifact] = complete["artifacts"]
+            assert artifact["metadata"] == {"provisional": True, "round_limit_reached": True}
+            assert artifact["parts"][0]["data"] == final.model_dump(mode="json")
+
+    assert analyze.await_count == 3
+    resumed_requirement = analyze.call_args.args[0]
+    assert resumed_requirement.description == "Plan reset"
+    history = json.loads(resumed_requirement.clarification_context)
+    assert [round_["user_answers"] for round_ in history] == [
+        {"reset-link-expiry": "Fifteen minutes", "delivery-channel": "Email"},
+        {"rate-limit": "Ten per hour"},
+    ]
+    assert store.get(*identity).state is WorkflowState.COMPLETED
+
+
+@pytest.mark.anyio
+async def test_concurrent_continuations_cannot_answer_a_later_round(
+    workflow_app, analysis_payload, monkeypatch
+):
+    pending = result_for(analysis_payload, analysis_payload["clarification_questions"])
+    completed = result_for(analysis_payload, [])
+    analyze = AsyncMock(side_effect=[pending, pending, completed])
+    app, store, created = workflow_app(analyze)
+    entered = asyncio.Event()
+    admitted = asyncio.Event()
+    execute = PreFlightAgentExecutor._continue
+    admit = PreFlightAgentExecutor.continuation_context
+    admissions = 0
+
+    async def block_first(self, context, updater, owner):
+        if not entered.is_set():
+            entered.set()
+            await admitted.wait()
+        return await execute(self, context, updater, owner)
+
+    def record_admission(self, *args):
+        nonlocal admissions
+        context = admit(self, *args)
+        admissions += 1
+        if admissions == 2:
+            admitted.set()
+        return context
+
+    monkeypatch.setattr(PreFlightAgentExecutor, "_continue", block_first)
+    monkeypatch.setattr(PreFlightAgentExecutor, "continuation_context", record_admission)
+    async with (
+        asyncio.timeout(5),
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url=URL) as client,
+    ):
+        initial = await rpc(client, "SendMessage", {"message": message([{"text": "Plan reset"}])})
+        task = initial.json()["result"]["task"]
+        async with asyncio.TaskGroup() as group:
+            first = group.create_task(rpc(client, "SendMessage", reply_to(task, "15 minutes")))
+            await entered.wait()
+            second = group.create_task(
+                rpc(client, "SendMessage", reply_to(task, "30 minutes", reply_id="concurrent"))
+            )
+        for response in (first.result(), second.result()):
+            assert (
+                response.json()["result"]["task"]["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+            )
+        assert analyze.await_count == 2
+        [identity] = created
+        snapshot = store.get(*identity)
+        assert snapshot.rounds[0].answers[0].text == "15 minutes"
+        assert not snapshot.rounds[1].answers
+        assert "error" in (await rpc(client, "SendMessage", reply_to(task, "15 minutes"))).json()
+        replay = await rpc(
+            client, "SendMessage", reply_to(task, "30 minutes", reply_id="concurrent")
+        )
+        assert "error" in replay.json()
+        finished = await rpc(
+            client, "SendMessage", reply_to(task, "20 minutes", reply_id="current-round")
+        )
+        assert finished.json()["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert analyze.await_count == 3
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("when", ["waiting", "released", "running", "resume_after_release"])
+async def test_follow_up_on_parked_or_running_workflow(
+    workflow_app, analysis_payload, monkeypatch, when
+):
+    first = result_for(analysis_payload, analysis_payload["clarification_questions"])
+    running = asyncio.Event()
+    closed = asyncio.Event()
+    released = asyncio.Event()
+    calls = 0
+
+    async def analyze(_requirement):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return first
+        if when == "resume_after_release":
+            return result_for(analysis_payload, [])
+        try:
+            running.set()
+            await asyncio.Future()
+        finally:
+            closed.set()
+
+    if when in ("released", "resume_after_release"):
+        from a2a.server.agent_execution.active_task_registry import ActiveTaskRegistry
+
+        remove = ActiveTaskRegistry._remove_task
+
+        async def record_release(self, active_task):
+            await remove(self, active_task)
+            released.set()
+
+        monkeypatch.setattr(ActiveTaskRegistry, "_remove_task", record_release)
+
+    app, store, created = workflow_app(analyze)
+    async with (
+        asyncio.timeout(5),
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app=app), base_url=URL) as client,
+    ):
+        initial = await rpc(client, "SendMessage", {"message": message([{"text": "Plan reset"}])})
+        task = initial.json()["result"]["task"]
+        [identity] = created
+        params = reply_to(task, "15 minutes")
+        if when == "running":
+            accepted = await rpc(
+                client, "SendMessage", params | {"configuration": {"returnImmediately": True}}
+            )
+            assert accepted.json()["result"]["task"]["status"]["state"] == "TASK_STATE_WORKING"
+            await running.wait()
+            competing = await rpc(
+                client, "SendMessage", reply_to(task, "20 minutes", reply_id="concurrent")
+            )
+            assert "error" in competing.json()
+        elif when in ("released", "resume_after_release"):
+            await released.wait()
+
+        if when == "resume_after_release":
+            response = await rpc(client, "SendMessage", params)
+            completed = response.json()["result"]["task"]
+            assert completed["status"]["state"] == "TASK_STATE_COMPLETED"
+            assert (completed["id"], completed["contextId"]) == (task["id"], task["contextId"])
+            assert store.get(*identity).state is WorkflowState.COMPLETED
+            assert calls == 2
+            return
+
+        cancelled = await rpc(client, "CancelTask", {"id": task["id"]})
+        assert cancelled.json()["result"]["status"]["state"] == "TASK_STATE_CANCELED"
+        assert store.get(*identity).state is WorkflowState.CANCELLED
+        assert "error" in (await rpc(client, "SendMessage", params)).json()
+        assert closed.is_set() == (when == "running")
+        assert calls == (2 if when == "running" else 1)
+
+
+def test_clarification_resume_failure_is_terminal(workflow_app, analysis_payload, caplog):
+    initial = result_for(analysis_payload, analysis_payload["clarification_questions"])
+    analyze = AsyncMock(side_effect=[initial, RuntimeError("private continuation failure")])
+    app, store, created = workflow_app(analyze)
+    with LOCAL_CLIENT(app) as client:
+        task = rpc(client, "SendMessage", {"message": message([{"text": "Plan reset"}])}).json()[
+            "result"
+        ]["task"]
+        working, failed = [
+            event["statusUpdate"]
+            for event in stream_results(
+                rpc(client, "SendStreamingMessage", reply_to(task, "Tomorrow"))
+            )
+        ]
+        assert working["status"]["state"] == "TASK_STATE_WORKING"
+        assert failed["status"]["state"] == "TASK_STATE_FAILED"
+        assert failed["status"]["message"]["parts"][0]["text"] == "Requirement analysis failed."
+        assert (
+            rpc(client, "GetTask", {"id": task["id"]}).json()["result"]["status"]
+            == failed["status"]
+        )
+        assert "error" in rpc(client, "SendMessage", reply_to(task, "15 minutes")).json()
+
+    [identity] = created
+    assert store.get(*identity).state is WorkflowState.FAILED
+    assert analyze.await_count == 2
+    assert "private continuation failure" not in caplog.text

@@ -3,7 +3,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from preflight.models import Requirement, RequirementAnalysis
+from preflight.models import ClarificationQuestion, Requirement, RequirementAnalysis
 
 
 def test_requirement_preserves_description():
@@ -69,3 +69,48 @@ def test_analysis_requires_all_fields(analysis_payload):
     assert {error["loc"] for error in exc.value.errors()} == {
         (field,) for field in analysis_payload
     }
+
+
+def test_clarification_schema_uses_required_nullable_default_and_strict_objects():
+    schema = RequirementAnalysis.model_json_schema()
+    item = schema["$defs"]["ClarificationQuestion"]
+    assert schema["properties"]["clarification_questions"]["items"] == {
+        "$ref": "#/$defs/ClarificationQuestion"
+    }
+    assert item["additionalProperties"] is False
+    assert set(item["required"]) == {"id", "question", "blocking", "rationale", "suggested_default"}
+    assert item["properties"]["suggested_default"]["anyOf"] == [
+        {"type": "string"},
+        {"type": "null"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("id", "Reset Link Expiry"),
+        ("id", "a" * 65),
+        ("question", " \n"),
+        ("blocking", "true"),
+        ("rationale", ""),
+        ("suggested_default", "\t"),
+        ("unexpected", "extra"),
+    ],
+)
+def test_clarification_rejects_invalid_fields(analysis_payload, field, value):
+    question = analysis_payload["clarification_questions"][0] | {field: value}
+    with pytest.raises(ValidationError) as exc:
+        ClarificationQuestion.model_validate(question)
+    assert exc.value.errors()[0]["loc"] == (field,)
+
+
+def test_analysis_rejects_duplicate_ids_and_legacy_strings(analysis_payload):
+    question = analysis_payload["clarification_questions"][0]
+    analysis_payload["clarification_questions"].append(question | {"blocking": False})
+    with pytest.raises(ValidationError, match="IDs must be unique"):
+        RequirementAnalysis.model_validate(analysis_payload)
+
+    analysis_payload["clarification_questions"] = [question["question"]]
+    with pytest.raises(ValidationError) as exc:
+        RequirementAnalysis.model_validate_json(json.dumps(analysis_payload))
+    assert exc.value.errors()[0]["loc"] == ("clarification_questions", 0)

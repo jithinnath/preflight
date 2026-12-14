@@ -1,0 +1,44 @@
+modules:
+  rovo:agentConnector:
+    - key: preflight-agent
+      name: PreFlight
+      description: >
+        A repository-aware engineering agent that analyzes
+        requirements, identifies ambiguities, and generates
+        implementation plans, acceptance criteria and test scenarios.
+      conversationStarters:
+        - Analyze this requirement
+        - Generate an implementation plan
+        - Identify missing acceptance criteria
+      productContexts:
+        - jira
+      protocols:
+        agent2Agent:
+          version: '1.0'
+          jsonRpcTransport:
+            endpoint: preflight-a2a-endpoint
+            streaming: true
+            pushNotifications: false
+
+  endpoint:
+    - key: preflight-a2a-endpoint
+      remote: preflight-backend
+      route:
+        path: /
+
+remotes:
+  - key: preflight-backend
+    baseUrl: https://elope-giver-hummus.ngrok-free.dev
+    operations:
+      - compute
+
+permissions:
+  scopes:
+    - read:jira-work
+
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/dea894e4-5e07-48eb-a08e-a707028a6bae

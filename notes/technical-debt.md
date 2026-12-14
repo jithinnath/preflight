@@ -33,6 +33,22 @@ tool succeeded. The result can still be empty or insufficient. Evidence quality
 and remaining gaps belong in the structured analysis. The investigation still
 has no aggregate tool-call or transcript-size budget.
 
+Live GitHub MCP runs during clarification validation encountered repeated
+`github__search_code` failures. The cause remains unverified. Investigate the
+failure categories and whether the runner should move sooner to file reads or
+directory listings when search repeatedly fails.
+
+## Clarification classification
+
+Live Gemini runs through LiteLLM validated the structured question schema and
+produced both blocking and non-blocking classifications. Those runs establish
+schema compatibility. Classification still depends on the model's judgment of
+engineering impact and whether the available evidence supports a safe default.
+An overly cautious classification can consume a round unnecessarily, and a
+missed blocker can let the workflow complete early. The same decision can also
+be raised again after an answer. Evaluate classification and question ID reuse
+against representative requirements before exposing workflow pauses to users.
+
 ## Release dependency review
 
 The v0.3.0 review retained MCP SDK 2.3.0 and removed the unused CLI extra.

@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import Callable, Sequence
 from time import monotonic
 
@@ -14,6 +15,7 @@ from preflight.agent.models import (
     RepositoryEvidenceStatus,
     ToolExecutionEvent,
 )
+from preflight.diagnostics import elapsed_ms, event, task_trace
 from preflight.llm import LLMClient, LLMError
 from preflight.tools.executor import ToolExecutor
 from preflight.tools.models import ToolPurpose, ToolResult
@@ -65,6 +67,9 @@ class AgentRunner:
             )
 
     async def run(self, messages: Sequence[ChatCompletionMessageParam]) -> AgentResult:
+        diagnostics = task_trace.get() is not None
+        if diagnostics:
+            event("runner.enter", level=logging.DEBUG, max_iterations=self.max_iterations)
         transcript = list(messages)
         tools = self.registry.get_definitions()
         evidence_status = (
@@ -74,7 +79,18 @@ class AgentRunner:
         )
 
         for iteration in range(1, self.max_iterations + 1):
+            started = monotonic()
+            if diagnostics:
+                event("runner.iteration_started", level=logging.DEBUG, iteration=iteration)
             message = await self.llm.complete(messages=transcript.copy(), tools=tools)
+            if diagnostics:
+                event(
+                    "runner.model_returned",
+                    level=logging.DEBUG,
+                    iteration=iteration,
+                    tool_calls=len(message.tool_calls or ()),
+                    duration_ms=elapsed_ms(started),
+                )
             assistant: ChatCompletionAssistantMessageParam = {"role": "assistant"}
             if message.content is not None:
                 assistant["content"] = message.content
