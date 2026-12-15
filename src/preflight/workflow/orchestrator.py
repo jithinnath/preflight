@@ -17,7 +17,7 @@ from preflight.workflow.models import (
     WorkflowState,
 )
 from preflight.workflow.policy import ClarificationPolicy
-from preflight.workflow.store import WorkflowStore
+from preflight.workflow.store import TaskIdentity, WorkflowStore, WorkflowVersionConflict
 
 
 class WorkflowOrchestrator:
@@ -35,7 +35,7 @@ class WorkflowOrchestrator:
         policy: ClarificationPolicy,
     ) -> None:
         self._analyze = analyze
-        self._store = store
+        self.store = store
         self._policy = policy
 
     async def start(
@@ -43,23 +43,22 @@ class WorkflowOrchestrator:
         owner_id: str,
         description: str,
         *,
-        on_started: Callable[[UUID], None] | None = None,
+        task: TaskIdentity | None = None,
+        on_claimed: Callable[[], Awaitable[None]] | None = None,
     ) -> Workflow:
         """Create, claim and run a workflow, returning its first outcome."""
-        ready = self._store.create(owner_id, description, policy=self._policy)
-        running = self._update(ready, StartAnalysis())
-        if on_started is not None:
-            on_started(running.id)
-        return await self._run(running)
+        ready = await self.store.create(owner_id, description, policy=self._policy, task=task)
+        running = await self._update(ready, StartAnalysis())
+        return await self.run_claimed(running, on_claimed=on_claimed)
 
-    def get(self, owner_id: str, workflow_id: UUID) -> Workflow:
-        return self._store.get(owner_id, workflow_id)
+    async def get(self, owner_id: str, workflow_id: UUID) -> Workflow:
+        return await self.store.get(owner_id, workflow_id)
 
-    def cancel_waiting(self, owner_id: str, workflow_id: UUID) -> None:
+    async def cancel_waiting(self, owner_id: str, workflow_id: UUID) -> None:
         """Cancel a parked workflow. Active runs are cancelled by their caller."""
-        workflow = self.get(owner_id, workflow_id)
+        workflow = await self.get(owner_id, workflow_id)
         if workflow.state is WorkflowState.AWAITING_ANSWERS:
-            self._update(workflow, AnalysisCancelled())
+            await self._update(workflow, AnalysisCancelled())
 
     async def resume(
         self,
@@ -71,31 +70,57 @@ class WorkflowOrchestrator:
         on_claimed: Callable[[], Awaitable[None]] | None = None,
     ) -> Workflow:
         """Validate and claim the published round before starting another analysis."""
-        running = self._store.update(
+        running = await self.store.update(
             owner_id,
             workflow_id,
             expected_version=expected_version,
             event=ResumeAnalysis(submission),
         )
-        return await self._run(running, on_claimed=on_claimed)
+        return await self.run_claimed(running, on_claimed=on_claimed)
 
-    async def _run(
+    async def run_claimed(
         self, running: Workflow, *, on_claimed: Callable[[], Awaitable[None]] | None = None
     ) -> Workflow:
+        """Execute a workflow whose running claim has already committed."""
+        requirement = running.requirement_for_run()
+        analysis_started = False
         try:
             if on_claimed is not None:
                 await on_claimed()
-            result = await self._analyze(running.requirement_for_run())
+            analysis_started = True
+            result = await self._analyze(requirement)
         except asyncio.CancelledError:
-            # The synchronous store write cannot be interrupted by further cancellation.
-            self._update(running, AnalysisCancelled())
+            # Finish recording cancellation even if the caller cancels again.
+            write = asyncio.create_task(self._update(running, AnalysisCancelled()))
+            while not write.done():
+                try:
+                    await asyncio.shield(write)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            # Observe an exception even if another cancellation won the race.
+            if (
+                not write.cancelled()
+                and (failure := write.exception()) is not None
+                and not isinstance(failure, WorkflowVersionConflict)
+            ):
+                event(
+                    "workflow.cancel_write_failed",
+                    level=logging.WARNING,
+                    exception_type=exception_type(failure),
+                )
             raise
         except Exception as exc:
+            failed = await self._update(running, AnalysisFailed())
+            if not analysis_started:
+                # Preserve a transport failure for the caller after persisting the outcome.
+                raise
             event("analysis.failed", level=logging.WARNING, exception_type=exception_type(exc))
-            return self._update(running, AnalysisFailed())
-        return self._update(running, AnalysisFinished(result))
+            return failed
+        return await self._update(running, AnalysisFinished(result))
 
-    def _update(self, snapshot: Workflow, change: WorkflowEvent) -> Workflow:
-        return self._store.update(
+    async def _update(self, snapshot: Workflow, change: WorkflowEvent) -> Workflow:
+        return await self.store.update(
             snapshot.owner_id, snapshot.id, expected_version=snapshot.version, event=change
         )

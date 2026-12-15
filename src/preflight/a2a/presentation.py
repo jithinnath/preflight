@@ -1,11 +1,17 @@
 import re
 from enum import StrEnum
 
+from a2a.helpers.proto_helpers import new_data_part, new_text_part
+from a2a.types import Part
+
 from preflight.agent.models import AgentStatus, RepositoryEvidenceStatus
 from preflight.models import AnalysisResult, ClarificationQuestion
+from preflight.workflow.models import Workflow
 
 JSON_OUTPUT_MODE = "application/json"
 MARKDOWN_OUTPUT_MODE = "text/markdown"
+ANALYSIS_ARTIFACT_NAME = "requirement-analysis"
+ANALYSIS_FAILED_TEXT = "Requirement analysis failed."
 
 
 class OutputProfile(StrEnum):
@@ -21,6 +27,38 @@ class OutputProfile(StrEnum):
         if self.publishes_json_artifact:
             return [JSON_OUTPUT_MODE, MARKDOWN_OUTPUT_MODE]
         return [MARKDOWN_OUTPUT_MODE]
+
+
+def clarification_part(workflow: Workflow, *, retry: bool = False) -> Part:
+    pending = workflow.rounds[-1]
+    return new_text_part(
+        render_clarification_markdown(pending.questions, pending.number, retry=retry),
+        MARKDOWN_OUTPUT_MODE,
+    )
+
+
+def completion_part(workflow: Workflow) -> Part:
+    return new_text_part(
+        render_analysis_markdown(
+            _final_result(workflow), round_limit_reached=workflow.round_limit_reached
+        ),
+        MARKDOWN_OUTPUT_MODE,
+    )
+
+
+def analysis_artifact(workflow: Workflow) -> tuple[list[Part], dict[str, bool]]:
+    metadata = {"provisional": workflow.provisional}
+    if workflow.round_limit_reached:
+        metadata["round_limit_reached"] = True
+    return [
+        new_data_part(_final_result(workflow).model_dump(mode="json"), JSON_OUTPUT_MODE)
+    ], metadata
+
+
+def _final_result(workflow: Workflow) -> AnalysisResult:
+    if workflow.final_result is None:
+        raise ValueError("The completed workflow has no final result.")
+    return workflow.final_result
 
 
 _MARKDOWN_ESCAPES = str.maketrans({char: f"\\{char}" for char in r"\`*_{}[]<>()#+-.!|~&=$"})

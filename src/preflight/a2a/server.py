@@ -1,25 +1,33 @@
 import argparse
+import asyncio
 import logging
 import os
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 from urllib.parse import urlsplit
+from weakref import WeakValueDictionary
 
 import uvicorn
 from a2a.server.agent_execution import RequestContext, RequestContextBuilder
+from a2a.server.agent_execution.active_task import ActiveTask
+from a2a.server.cluster.task_store import StoredTask, VersionedTaskStore
 from a2a.server.context import ServerCallContext
 from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.routes.agent_card_routes import create_agent_card_routes
 from a2a.server.routes.fastapi_routes import add_a2a_routes_to_fastapi
 from a2a.server.routes.jsonrpc_dispatcher import JsonRpcDispatcher
-from a2a.server.tasks import InMemoryTaskStore
+from a2a.server.tasks import InMemoryTaskStore, TaskStore
 from a2a.types import AgentCard, CancelTaskRequest, SendMessageRequest, Task, TaskState
-from a2a.utils.errors import InvalidParamsError, TaskNotFoundError
+from a2a.utils.errors import InternalError, InvalidParamsError, TaskNotFoundError
+from asyncpg.exceptions import InterfaceError, PostgresError  # pyright: ignore[reportMissingTypeStubs]
 from dotenv import load_dotenv
 from fastapi import FastAPI
+from sqlalchemy import select
+from sqlalchemy.engine import URL
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
@@ -29,6 +37,8 @@ from preflight.a2a.auth import (
     A2AAuthMiddleware,
     ForgeAuthConfig,
     ForgeCallContextBuilder,
+    LocalCallContextBuilder,
+    authenticated_task_owner,
     is_loopback,
 )
 from preflight.a2a.card import create_agent_card
@@ -44,6 +54,15 @@ from preflight.agent.models import ToolExecutionEvent
 from preflight.diagnostics import event, identifier, logger
 from preflight.mcp.github import GitHubRepository
 from preflight.models import AnalysisResult, Requirement
+from preflight.persistence import (
+    PostgresWorkflowStore,
+    create_database_engine,
+    create_session_factory,
+    load_database_url,
+)
+from preflight.persistence.recovery import reconcile
+from preflight.persistence.schema import TaskReplyRow, TaskRow, TaskWorkflowRow, WorkflowRow
+from preflight.persistence.task_store import PostgresTaskStore
 from preflight.runtime import analyze_requirement
 from preflight.tools.repository import RepositoryTools
 from preflight.workflow.orchestrator import WorkflowOrchestrator
@@ -72,7 +91,9 @@ def _trace_tool(tool: ToolExecutionEvent) -> None:
 
 
 class _WorkflowContextBuilder(RequestContextBuilder):
-    def __init__(self, store: InMemoryTaskStore, executor: PreFlightAgentExecutor) -> None:
+    def __init__(
+        self, store: TaskStore | VersionedTaskStore, executor: PreFlightAgentExecutor
+    ) -> None:
         self._store = store
         self._executor = executor
 
@@ -88,17 +109,22 @@ class _WorkflowContextBuilder(RequestContextBuilder):
             return RequestContext(call_context=context, request=params, context_id=context_id)
         # The SDK validates identity before calling the builder and reloads the
         # task at execution time. Pin this reply to the currently published round.
-        task = task or await self._store.get(task_id, context)
+        if task is None:
+            stored = await self._store.get(task_id, context)
+            task = stored.task if isinstance(stored, StoredTask) else stored
         if task is None or task.id != task_id:
             raise TaskNotFoundError()
         if context_id != task.context_id:
             raise InvalidParamsError(message="The context ID does not match the task.")
-        return self._executor.continuation_context(context, params, task)
+        return await self._executor.continuation_context(context, params, task)
 
 
 class _WorkflowRequestHandler(DefaultRequestHandler):
     def __init__(
-        self, executor: PreFlightAgentExecutor, task_store: InMemoryTaskStore, card: AgentCard
+        self,
+        executor: PreFlightAgentExecutor,
+        task_store: TaskStore | VersionedTaskStore,
+        card: AgentCard,
     ) -> None:
         super().__init__(
             agent_executor=executor,
@@ -108,6 +134,24 @@ class _WorkflowRequestHandler(DefaultRequestHandler):
             interrupted_task_timeout=1.0,
         )
         self._executor = executor
+        self._routing_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = (
+            WeakValueDictionary()
+        )
+
+    def _routing_lock(self, context: ServerCallContext, task_id: str) -> asyncio.Lock:
+        key = (authenticated_task_owner(context), task_id)
+        return self._routing_locks.setdefault(key, asyncio.Lock())
+
+    async def _setup_active_task(
+        self, params: SendMessageRequest, call_context: ServerCallContext
+    ) -> tuple[ActiveTask, RequestContext]:
+        setup = super()._setup_active_task
+        if not params.message.task_id:
+            return await setup(params, call_context)
+        # Keep the SDK's idle cancellation fallback from racing the creation
+        # of an active registry entry for a continuing task.
+        async with self._routing_lock(call_context, params.message.task_id):
+            return await setup(params, call_context)
 
     async def on_cancel_task(
         self, params: CancelTaskRequest, context: ServerCallContext
@@ -116,10 +160,11 @@ class _WorkflowRequestHandler(DefaultRequestHandler):
             "Callable[[CancelTaskRequest, ServerCallContext], Awaitable[Task | None]]",
             super().on_cancel_task,  # pyright: ignore[reportUnknownMemberType]
         )
-        task = await cancel(params, context)
-        if task is not None and task.status.state == TaskState.TASK_STATE_CANCELED:
-            # After SDK idle release, cancellation goes directly through task storage.
-            self._executor.cancel_waiting(task.id, context)
+        async with self._routing_lock(context, params.id):
+            task = await cancel(params, context)
+            if task is not None and task.status.state == TaskState.TASK_STATE_CANCELED:
+                # In-memory cancellation after idle release bypasses the executor.
+                await self._executor.cancel_waiting(task.id, context)
         return task
 
 
@@ -132,6 +177,8 @@ def create_app(
     wire_diagnostics: bool = False,
     output_profile: OutputProfile = OutputProfile.STANDARD,
     orchestrator: WorkflowOrchestrator | None = None,
+    persistence: Literal["memory", "postgres"] = "memory",
+    database_url: URL | None = None,
 ) -> FastAPI:
     if max_iterations < 1:
         raise ValueError("max_iterations must be positive")
@@ -147,34 +194,88 @@ def create_app(
     forge = forge_auth is not None
     card = create_agent_card(advertised_url, forge=forge, output_profile=output_profile)
 
-    def task_owner(context: ServerCallContext) -> str:
-        return context.tenant if forge else "local"
+    if persistence == "postgres" and orchestrator is not None:
+        raise ValueError("PostgreSQL mode configures its own workflow orchestrator.")
+    url = (database_url or load_database_url()) if persistence == "postgres" else None
+    context_builder = ForgeCallContextBuilder() if forge else LocalCallContextBuilder()
 
-    if orchestrator is None:
-        orchestrator = WorkflowOrchestrator(
-            analyze=analyze, store=InMemoryWorkflowStore(), policy=ClarificationPolicy()
+    def make_handler(
+        workflow: WorkflowOrchestrator, tasks: InMemoryTaskStore | PostgresTaskStore
+    ) -> _WorkflowRequestHandler:
+        executor = PreFlightAgentExecutor(
+            workflow,
+            owner_resolver=authenticated_task_owner,
+            output_profile=output_profile,
+            creation_receipt=tasks.creation_receipt
+            if isinstance(tasks, PostgresTaskStore)
+            else None,
         )
-    executor = PreFlightAgentExecutor(
-        orchestrator, owner_resolver=task_owner, output_profile=output_profile
-    )
-    handler = _WorkflowRequestHandler(executor, InMemoryTaskStore(owner_resolver=task_owner), card)
+        return _WorkflowRequestHandler(executor, tasks, card)
+
+    memory_handler = None
+    dispatcher = None
+    if url is None:
+        memory_handler = make_handler(
+            orchestrator
+            or WorkflowOrchestrator(
+                analyze=analyze, store=InMemoryWorkflowStore(), policy=ClarificationPolicy()
+            ),
+            InMemoryTaskStore(owner_resolver=authenticated_task_owner),
+        )
+        dispatcher = JsonRpcDispatcher(memory_handler, context_builder=context_builder)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
+        nonlocal dispatcher
+        if url is None:
+            try:
+                yield
+            finally:
+                if memory_handler is not None:
+                    await memory_handler.aclose()
+            return
+
+        engine = create_database_engine(url)
         try:
-            yield
+            try:
+                async with engine.connect() as connection:
+                    for table in (WorkflowRow, TaskRow, TaskWorkflowRow, TaskReplyRow):
+                        await connection.execute(select(table).limit(0))
+            except (SQLAlchemyError, PostgresError, InterfaceError, OSError):
+                raise RuntimeError(
+                    "PostgreSQL startup check failed. Verify connectivity and migrations."
+                ) from None
+            sessions = create_session_factory(engine)
+            try:
+                await reconcile(sessions, output_profile)
+            except Exception as exc:
+                event("recovery.failed", level=logging.ERROR, exception_type=type(exc).__name__)
+                raise RuntimeError("PostgreSQL startup reconciliation failed.") from None
+            handler = make_handler(
+                WorkflowOrchestrator(
+                    analyze=analyze,
+                    store=PostgresWorkflowStore(sessions),
+                    policy=ClarificationPolicy(),
+                ),
+                PostgresTaskStore(sessions, owner_resolver=authenticated_task_owner),
+            )
+            dispatcher = JsonRpcDispatcher(handler, context_builder=context_builder)
+            try:
+                yield
+            finally:
+                dispatcher = None
+                await handler.aclose()
         finally:
-            await handler.aclose()
+            await engine.dispose()
 
     app = FastAPI(title=card.name, lifespan=lifespan)
     protect_sdk_logs()
     app.add_middleware(A2AAuthMiddleware, forge_auth=forge_auth)
     app.add_middleware(A2ADiagnosticsMiddleware, wire_diagnostics=wire_diagnostics)
-    dispatcher = JsonRpcDispatcher(
-        handler, context_builder=ForgeCallContextBuilder() if forge else None
-    )
 
     async def handle_requests(request: Request) -> Response:
+        if dispatcher is None:
+            raise InternalError(message="A2A persistence has not started.")
         return await dispatcher.handle_requests(DiagnosticRequest(request.scope, request.receive))
 
     add_a2a_routes_to_fastapi(
@@ -193,6 +294,12 @@ def main(argv: list[str] | None = None) -> int:
     destination.add_argument("--repo", type=Path, help="Authorized local repository root")
     destination.add_argument(
         "--github-repo", metavar="OWNER/REPO", help="Authorized GitHub repository"
+    )
+    parser.add_argument(
+        "--persistence",
+        choices=("memory", "postgres"),
+        default="memory",
+        help="A2A and workflow storage mode (default: %(default)s)",
     )
     parser.add_argument(
         "--auth-mode",
@@ -282,6 +389,10 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, RuntimeError, ValueError):
             parser.error("--repo must point to a valid repository directory")
 
+    try:
+        database_url = load_database_url() if args.persistence == "postgres" else None
+    except ValueError as exc:
+        parser.error(str(exc))
     app = create_app(
         repository,
         advertised_url=advertised_url,
@@ -289,6 +400,8 @@ def main(argv: list[str] | None = None) -> int:
         forge_auth=forge_auth,
         wire_diagnostics=args.wire_diagnostics,
         output_profile=args.output_profile,
+        persistence=args.persistence,
+        database_url=database_url,
     )
     log_config = deepcopy(LOGGING_CONFIG)
     log_config["filters"] = {"safe_uvicorn": {"()": UvicornExceptionFilter}}
@@ -303,6 +416,12 @@ def main(argv: list[str] | None = None) -> int:
         "propagate": False,
     }
     uvicorn.run(
-        app, host=host, port=args.port, proxy_headers=False, access_log=False, log_config=log_config
+        app,
+        host=host,
+        port=args.port,
+        workers=1 if args.persistence == "postgres" else None,
+        proxy_headers=False,
+        access_log=False,
+        log_config=log_config,
     )
     return 0

@@ -364,15 +364,15 @@ during normal response termination. It adds HTTP/1.1 transfer framing after the
 ASGI boundary, and a successful handoff does not confirm that ngrok or Jira
 received the bytes.
 
-Tasks and artifacts are single-process and in memory until restart. Authorization
-is installation-wide. The server supports commercial Atlassian Cloud, and push
-notifications are disabled. The selected repository and MCP endpoint are controlled
-by the server operator.
+Authorization is installation-wide. The server supports commercial Atlassian
+Cloud, and push notifications are disabled. The server operator selects the
+repository and MCP endpoint. A2A defaults to `--persistence memory` and loses
+task and workflow state on restart. PostgreSQL mode is described below.
 
 ## Architecture
 
 - The CLI uses `asyncio.run()` to run one analysis. The A2A adapter uses the
-  SDK's request handler and task store to manage the lifecycle of each request.
+  SDK's request handler and PreFlight's configured task store to manage each request.
   Both entry points use the same runtime composition, which owns the tool
   registry, model client and any MCP connections for each analysis. `LLMClient` uses
   `AsyncOpenAI` for investigation and validates structured finalization with
@@ -430,10 +430,97 @@ zero or one to reduce the number of rounds. Suggested defaults require explicit
 user acceptance. At the limit, `provisional`, `round_limit_reached` and
 `unresolved_blockers` describe the outcome alongside the latest analysis.
 
-The in-memory store returns detached snapshots. Records live in one process and
-are lost on restart. A2A binds the authenticated task owner and task context to
-the workflow and checks the published version before resuming it. The CLI
-delivers the result of a single analysis, including any blocking questions.
+Both workflow stores expose async methods and return detached snapshots. A2A
+binds the authenticated task owner and task context to the workflow. Before
+resuming, it checks the current prompt and workflow version and uses the reply's
+message ID for replay protection. The CLI delivers the result of a single
+analysis, including any blocking questions.
+
+### PostgreSQL A2A and workflow persistence
+
+Set `DATABASE_URL` in the shell or in the project's `.env`. Use a
+PostgreSQL URL with an explicit database name, for example
+`postgresql+asyncpg://localhost:5432/preflight`. The `postgresql://` and
+`postgres://` schemes normalize to the asyncpg driver. Supply credentials as
+needed and percent-encode reserved URL characters in them. For a remote
+database with a trusted certificate, use `?ssl=verify-full`. The only supported
+query option is asyncpg’s `ssl` mode.
+
+Create the database first, then run migrations from the checkout with a role
+that can create tables in the target schema.
+
+```sh
+uv run --locked alembic upgrade head
+uv run --locked alembic current
+uv run --locked preflight-a2a --auth-mode local --persistence postgres --repo .
+```
+
+`--persistence postgres` enables durable tasks, workflows, associations and
+clarification replay protection together. It works with either authentication
+mode and either output profile. Run **one active replica with one worker per
+database**, including during restarts and deployments. Stop the old worker
+before starting its replacement. Recovery assumes exclusive use of the
+database by this worker. Keep the output profile consistent across restarts.
+The app checks the schema and reconciles saved state before accepting
+requests. Required repair failures prevent startup. Run Alembic before
+starting the app. The app does not create or migrate tables.
+
+`uv run --locked alembic upgrade head --sql` prints the SQL without a database
+connection. Downgrading to `0002_a2a_tasks` keeps reply IDs, but drops their
+prompt reservations and the retry-prompt flag. The older version treats those
+IDs as already used. Downgrading to `0001_workflows` drops A2A tasks,
+their workflow associations and reply IDs, while retaining workflow snapshots.
+`uv run --locked alembic downgrade base` also drops the workflow table. Stop
+the server and back up any data you need before downgrading.
+
+PreFlight uses a dedicated PostgreSQL adapter for the SDK's local, version-aware
+request handler. The SDK's `DatabaseTaskStore` uses an unconditional merge by
+task ID and exposes no owner-conditioned write interface. PreFlight's adapter
+claims a globally unique task ID with `INSERT … ON CONFLICT DO NOTHING`, then
+uses owner-qualified row locks and version checks for updates. Owner and
+context IDs are immutable through the adapter. The owner comes from middleware
+that verifies the Forge installation or accepts a local loopback connection.
+Every read, list and delete uses that owner. Tasks are stored as protobuf bytes,
+with separate status and nanosecond timestamp fields for filtering and cursors.
+
+The SDK commits the submitted task before execution creates the workflow.
+PreFlight inserts the workflow and its association in one transaction, then
+claims the workflow in a separate short transaction. Composite foreign keys
+enforce a matching task owner and context and a matching workflow owner. Each
+task has at most one workflow, and each workflow has at most one A2A task.
+Reply IDs are unique per owner and task. Ingress reserves an ID for the
+published prompt. A valid reply consumes that reservation in the same
+transaction that checks the workflow version, saves the answers and claims
+`running`. If the claim rolls back or the process exits before claiming it,
+the same ID can retry against that prompt. A reservation cannot answer another
+round. Transactions close before analysis, model requests or MCP calls.
+
+At startup, the saved workflow supplies the outcome and the A2A task supplies
+protocol history and identifiers. Recovery reconstructs missing completion or
+clarification responses using the regular presentation code. It projects
+saved failures and cancellations, and marks interrupted submissions and
+`ready` or `running` workflows failed. Submit a new task to retry interrupted
+analysis. Recovery never reruns a model or calls MCP. Each repair commits
+independently, so another startup can finish repairs after an interruption.
+Two conflicting terminal states are logged and preserved for operator review.
+
+Clients can poll with `GetTask` after restart. Persisted task reconciliation
+does not guarantee delivery over a previously disconnected Jira SSE stream.
+See [technical debt](notes/technical-debt.md#workflow-and-a2a-persistence) for
+the remaining commit and delivery boundaries.
+
+For a standalone workflow consumer, set `DATABASE_URL` in the environment.
+Use `preflight.persistence.load_database_url()` and `create_database_engine()`
+to create an async engine. Pass `create_session_factory(engine)` to
+`PostgresWorkflowStore` and inject that store into `WorkflowOrchestrator`.
+Await `engine.dispose()` when the consumer shuts down.
+
+The workflow table uses an owner and workflow ID primary key. State, version, and
+timestamps are relational fields. Requirements, policy, clarification rounds,
+analyses, answers and the round-limit outcome live in JSONB. Each write validates
+the existing domain transition and compares owner, workflow ID, state, and
+version before publishing the next snapshot. Transactions close before
+analysis begins. Schema changes run through Alembic.
 
 ## Security and limitations
 
@@ -542,6 +629,18 @@ coverage when run with `--cov`. Bandit scans the application source. pip-audit c
 hashed runtime and development dependencies from `uv.lock` against PyPI's advisory
 service for the active platform and Python version. Investigate each finding and document
 its disposition in the pull request.
+
+To include PostgreSQL integration tests, create a dedicated, empty database
+with a name starting with `preflight_test`. Set
+`PREFLIGHT_TEST_DATABASE_URL` in the test shell to that database’s URL. The
+suite checks its identity and migration state, runs Alembic upgrade and
+downgrade, and returns it to base at teardown. Reserve the database for one test
+process at a time. With the test URL unset, the PostgreSQL tests skip.
+
+```sh
+uv run --locked pytest tests/test_postgres*.py
+uv run --locked pytest --cov
+```
 
 Use `uv add` or `uv add --dev` for dependency changes and include the updated
 `pyproject.toml` and `uv.lock` in the pull request. Run

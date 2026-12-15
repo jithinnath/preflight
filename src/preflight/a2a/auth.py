@@ -10,6 +10,7 @@ import httpx2
 import jwt
 from a2a.server.context import ServerCallContext
 from a2a.server.routes.common import DefaultServerCallContextBuilder
+from a2a.utils.errors import InternalError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -31,6 +32,7 @@ _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _APP_ID = re.compile(rf"ari:cloud:ecosystem::app/{_UUID}")
 _INSTALLATION_ID = re.compile(rf"ari:cloud:ecosystem::installation/{_UUID}")
 _BEARER = re.compile(rb"Bearer +([a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+)", re.I)
+_AUTHENTICATED_OWNER = "preflight.authenticated_owner"
 
 
 def is_loopback(host: str) -> bool:
@@ -199,6 +201,7 @@ class A2AAuthMiddleware:
             if peer is None or not is_loopback(peer[0]):
                 await JSONResponse({"detail": "Local access only"}, 403)(scope, receive, send)
                 return
+            clean_scope[_AUTHENTICATED_OWNER] = "local"
         else:
             reason = "invalid_authorization_header" if authorization else "missing_fit"
             try:
@@ -223,17 +226,31 @@ class A2AAuthMiddleware:
                 response = JSONResponse({"detail": "Forge installation is not authorized"}, 403)
                 await response(scope, receive, send)
                 return
-            clean_scope["preflight.installation_id"] = installation_id
+            clean_scope[_AUTHENTICATED_OWNER] = installation_id
             event("fit.authentication", outcome="accepted")
 
         await self.app(clean_scope, receive, send)
 
 
-class ForgeCallContextBuilder(DefaultServerCallContextBuilder):
+class LocalCallContextBuilder(DefaultServerCallContextBuilder):
     def build(self, request: Request) -> ServerCallContext:
-        installation_id: object = request.scope.get("preflight.installation_id")
-        if not isinstance(installation_id, str) or not installation_id:
-            raise RuntimeError("Missing authenticated Forge installation")
+        owner: object = request.scope.get(_AUTHENTICATED_OWNER)
+        if not isinstance(owner, str) or not owner:
+            raise InternalError(message="Authenticated task owner is unavailable.")
         context = super().build(request)
-        context.tenant = installation_id
+        context.state[_AUTHENTICATED_OWNER] = owner
+        return context
+
+
+def authenticated_task_owner(context: ServerCallContext) -> str:
+    owner: object = context.state.get(_AUTHENTICATED_OWNER)
+    if not isinstance(owner, str) or not owner:
+        raise InternalError(message="Authenticated task owner is unavailable.")
+    return owner
+
+
+class ForgeCallContextBuilder(LocalCallContextBuilder):
+    def build(self, request: Request) -> ServerCallContext:
+        context = super().build(request)
+        context.tenant = authenticated_task_owner(context)
         return context

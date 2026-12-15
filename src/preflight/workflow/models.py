@@ -71,6 +71,11 @@ class AnalysisFailed:
 
 
 @dataclass(frozen=True)
+class AnalysisInterrupted:
+    """Fail a ready or running workflow whose process stopped."""
+
+
+@dataclass(frozen=True)
 class AnalysisCancelled:
     """End a running workflow or one waiting for answers."""
 
@@ -81,6 +86,7 @@ type WorkflowEvent = (
     | SubmitAnswers
     | ResumeAnalysis
     | AnalysisFailed
+    | AnalysisInterrupted
     | AnalysisCancelled
 )
 
@@ -111,6 +117,8 @@ class Workflow:
             case WorkflowState.RUNNING, AnalysisFinished(result=result):
                 updated = self._finish_analysis(result)
             case WorkflowState.RUNNING, AnalysisFailed():
+                updated = replace(self, state=WorkflowState.FAILED)
+            case WorkflowState.READY | WorkflowState.RUNNING, AnalysisInterrupted():
                 updated = replace(self, state=WorkflowState.FAILED)
             case WorkflowState.RUNNING | WorkflowState.AWAITING_ANSWERS, AnalysisCancelled():
                 updated = replace(self, state=WorkflowState.CANCELLED)

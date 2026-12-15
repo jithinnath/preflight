@@ -1,11 +1,9 @@
 import asyncio
 import json
 import logging
-from dataclasses import dataclass, field
+from collections.abc import Callable
 from time import monotonic
-from uuid import UUID
 
-from a2a.helpers.proto_helpers import new_data_part, new_text_part
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
@@ -19,16 +17,22 @@ from preflight.a2a.card import INPUT_MODE
 from preflight.a2a.clarification import parse_answers
 from preflight.a2a.diagnostics import log_message_structure
 from preflight.a2a.presentation import (
-    JSON_OUTPUT_MODE,
-    MARKDOWN_OUTPUT_MODE,
+    ANALYSIS_ARTIFACT_NAME,
+    ANALYSIS_FAILED_TEXT,
     OutputProfile,
-    render_analysis_markdown,
-    render_clarification_markdown,
+    analysis_artifact,
+    clarification_part,
+    completion_part,
 )
 from preflight.diagnostics import elapsed_ms, event, exception_type, identifier, task_trace
+from preflight.persistence.workflow_store import (
+    PostgresWorkflowStore,
+    ReplyReservation,
+    WorkflowPersistenceError,
+)
 from preflight.workflow.models import InvalidWorkflowTransition, Workflow, WorkflowState
 from preflight.workflow.orchestrator import WorkflowOrchestrator
-from preflight.workflow.store import WorkflowVersionConflict
+from preflight.workflow.store import TaskIdentity, WorkflowVersionConflict
 
 
 def _jira_work_item(data: Value) -> dict[str, str]:
@@ -98,17 +102,14 @@ def _task_updater(context: RequestContext, event_queue: EventQueue) -> TaskUpdat
     return TaskUpdater(event_queue, task_id, context_id)
 
 
-@dataclass
-class _TaskWorkflow:
-    context_id: str
-    workflow_id: UUID
-    prompt_id: str = ""
-    reply_ids: set[str] = field(default_factory=set[str])
-
-
 class ContinuationContext(RequestContext):
     def __init__(
-        self, call_context: ServerCallContext, params: SendMessageRequest, task: Task, version: int
+        self,
+        call_context: ServerCallContext,
+        params: SendMessageRequest,
+        task: Task,
+        version: int,
+        reservation: ReplyReservation | None = None,
     ) -> None:
         super().__init__(
             call_context=call_context,
@@ -118,6 +119,7 @@ class ContinuationContext(RequestContext):
             task=task,
         )
         self.workflow_version = version
+        self.reservation = reservation
 
 
 class PreFlightAgentExecutor(AgentExecutor):
@@ -127,35 +129,52 @@ class PreFlightAgentExecutor(AgentExecutor):
         *,
         owner_resolver: OwnerResolver,
         output_profile: OutputProfile = OutputProfile.STANDARD,
+        creation_receipt: Callable[[ServerCallContext], asyncio.Event] | None = None,
     ) -> None:
         self._orchestrator = orchestrator
         self._owner_resolver = owner_resolver
         self._output_profile = output_profile
-        self._workflows: dict[tuple[str, str], _TaskWorkflow] = {}
+        self._store = orchestrator.store
+        self._creation_receipt = creation_receipt
 
-    def continuation_context(
+    async def continuation_context(
         self, context: ServerCallContext, params: SendMessageRequest, task: Task
     ) -> ContinuationContext:
         owner = self._owner_resolver(context)
-        binding = self._workflows.get((owner, task.id))
+        binding = await self._store.find_task(owner, task.id)
         if binding is None or binding.context_id != task.context_id:
             raise TaskNotFoundError()
         if (
             task.status.state != TaskState.TASK_STATE_INPUT_REQUIRED
+            or not binding.prompt_id
             or task.status.message.message_id != binding.prompt_id
         ):
             raise UnsupportedOperationError(message="The task is not waiting for a reply.")
-        workflow = self._orchestrator.get(owner, binding.workflow_id)
-        if workflow.state is not WorkflowState.AWAITING_ANSWERS:
+        workflow = await self._orchestrator.get(owner, binding.workflow_id)
+        if (
+            workflow.state is not WorkflowState.AWAITING_ANSWERS
+            or workflow.version != binding.prompt_version
+        ):
             raise UnsupportedOperationError(message="The task is not waiting for a reply.")
         message_id = params.message.message_id
-        if message_id in binding.reply_ids or any(
-            message.message_id == message_id for message in task.history
-        ):
+        if any(message.message_id == message_id for message in task.history):
             raise UnsupportedOperationError(message="This message ID has already been used.")
-        # Record admission even if the SDK queues this reply until its round has advanced.
-        binding.reply_ids.add(message_id)
-        return ContinuationContext(context, params, task, workflow.version)
+        reservation = None
+        if isinstance(self._store, PostgresWorkflowStore):
+            if message_id == binding.prompt_id:
+                raise UnsupportedOperationError(message="This message ID has already been used.")
+            reservation = ReplyReservation(task.id, binding, message_id)
+            try:
+                accepted = await self._store.reserve_reply(owner, reservation)
+            except WorkflowVersionConflict:
+                raise UnsupportedOperationError(
+                    message="The task is not waiting for a reply."
+                ) from None
+        else:
+            accepted = await self._store.record_reply(owner, task.id, message_id)
+        if not accepted:
+            raise UnsupportedOperationError(message="This message ID has already been used.")
+        return ContinuationContext(context, params, task, workflow.version, reservation)
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         scope = task_trace.set(identifier(context.task_id))
@@ -190,6 +209,11 @@ class PreFlightAgentExecutor(AgentExecutor):
         except ValueError:
             description = None
 
+        receipt = (
+            self._creation_receipt(context.call_context)
+            if self._creation_receipt is not None and description is not None
+            else None
+        )
         await event_queue.enqueue_event(
             Task(
                 id=updater.task_id,
@@ -208,20 +232,26 @@ class PreFlightAgentExecutor(AgentExecutor):
             event("task.state", state="TASK_STATE_REJECTED")
             return "rejected"
 
-        await updater.start_work()
-        event("task.state", state="TASK_STATE_WORKING")
-
-        def bind(workflow_id: UUID) -> None:
-            self._workflows[owner, updater.task_id] = _TaskWorkflow(updater.context_id, workflow_id)
-
-        workflow = await self._orchestrator.start(owner, description, on_started=bind)
-        return await self._publish(updater, self._workflows[owner, updater.task_id], workflow)
+        if receipt is not None:
+            async with asyncio.timeout(10):
+                await receipt.wait()
+        workflow = await self._orchestrator.start(
+            owner,
+            description,
+            task=TaskIdentity(updater.task_id, updater.context_id),
+            on_claimed=lambda: self._start_work(updater),
+        )
+        return await self._publish(updater, workflow)
 
     async def _continue(
         self, context: ContinuationContext, updater: TaskUpdater, owner: str
     ) -> str:
         task = context.current_task
-        binding = self._workflows.get((owner, updater.task_id))
+        try:
+            binding = await self._store.find_task(owner, updater.task_id)
+        except WorkflowPersistenceError:
+            event("workflow.reply_read_failed", level=logging.ERROR)
+            return "reply_read_failed"
         if (
             task is None
             or binding is None
@@ -229,9 +259,20 @@ class PreFlightAgentExecutor(AgentExecutor):
             or task.context_id != updater.context_id
             or binding.context_id != updater.context_id
             or task.status.state != TaskState.TASK_STATE_INPUT_REQUIRED
+            or (
+                context.reservation is not None
+                and (
+                    binding != context.reservation.binding
+                    or task.status.message.message_id != binding.prompt_id
+                )
+            )
         ):
             return "stale_reply"
-        workflow = self._orchestrator.get(owner, binding.workflow_id)
+        try:
+            workflow = await self._orchestrator.get(owner, binding.workflow_id)
+        except WorkflowPersistenceError:
+            event("workflow.reply_read_failed", level=logging.ERROR)
+            return "reply_read_failed"
         if (
             workflow.state is not WorkflowState.AWAITING_ANSWERS
             or workflow.version != context.workflow_version
@@ -246,100 +287,96 @@ class PreFlightAgentExecutor(AgentExecutor):
             text = ""
         submission = parse_answers(text, workflow.rounds[-1])
         if submission is None:
-            await self._request_input(updater, binding, workflow, retry=True)
+            await self._request_input(updater, workflow, retry=True)
             return "input_required"
 
-        async def start_work() -> None:
-            await updater.start_work()
-            event("task.state", state="TASK_STATE_WORKING")
-
+        if isinstance(self._store, PostgresWorkflowStore) and context.reservation is not None:
+            try:
+                running = await self._store.claim_reply(owner, context.reservation, submission)
+            except (WorkflowVersionConflict, InvalidWorkflowTransition):
+                return "stale_reply"
+            except WorkflowPersistenceError:
+                # Raising here would make the SDK mark the task failed and save
+                # the reply in history even if the claim transaction rolled back.
+                event("workflow.reply_claim_failed", level=logging.ERROR)
+                return "reply_claim_failed"
+            updated = await self._orchestrator.run_claimed(
+                running, on_claimed=lambda: self._start_work(updater)
+            )
+            return await self._publish(updater, updated)
         try:
             updated = await self._orchestrator.resume(
                 owner,
                 workflow.id,
                 expected_version=context.workflow_version,
                 submission=submission,
-                on_claimed=start_work,
+                on_claimed=lambda: self._start_work(updater),
             )
         except (WorkflowVersionConflict, InvalidWorkflowTransition):
             # The workflow store is the final authority on the round and version.
             return "stale_reply"
-        return await self._publish(updater, binding, updated)
+        return await self._publish(updater, updated)
+
+    @staticmethod
+    async def _start_work(updater: TaskUpdater) -> None:
+        await updater.start_work()
+        event("task.state", state="TASK_STATE_WORKING")
 
     async def _request_input(
-        self, updater: TaskUpdater, binding: _TaskWorkflow, workflow: Workflow, *, retry: bool
+        self, updater: TaskUpdater, workflow: Workflow, *, retry: bool
     ) -> None:
-        pending = workflow.rounds[-1]
-        message = updater.new_agent_message(
-            parts=[
-                new_text_part(
-                    render_clarification_markdown(pending.questions, pending.number, retry=retry),
-                    MARKDOWN_OUTPUT_MODE,
-                )
-            ]
+        message = updater.new_agent_message(parts=[clarification_part(workflow, retry=retry)])
+        await self._store.record_prompt(
+            workflow.owner_id, updater.task_id, message.message_id, workflow.version, retry=retry
         )
-        binding.prompt_id = message.message_id
         await updater.requires_input(message)
         event("task.state", state="TASK_STATE_INPUT_REQUIRED")
 
-    async def _publish(
-        self, updater: TaskUpdater, binding: _TaskWorkflow, workflow: Workflow
-    ) -> str:
+    async def _publish(self, updater: TaskUpdater, workflow: Workflow) -> str:
         if workflow.state is WorkflowState.AWAITING_ANSWERS:
-            await self._request_input(updater, binding, workflow, retry=False)
+            await self._request_input(updater, workflow, retry=False)
             return "input_required"
         if workflow.state is WorkflowState.CANCELLED:
             await updater.cancel()
             event("task.state", state="TASK_STATE_CANCELED")
             return "cancelled"
-        result = workflow.final_result
-        if workflow.state is not WorkflowState.COMPLETED or result is None:
-            await updater.failed(
-                updater.new_agent_message(parts=[Part(text="Requirement analysis failed.")])
-            )
+        if workflow.state is not WorkflowState.COMPLETED or workflow.final_result is None:
+            await updater.failed(updater.new_agent_message(parts=[Part(text=ANALYSIS_FAILED_TEXT)]))
             event("task.state", state="TASK_STATE_FAILED")
             return "failed"
 
         if self._output_profile.publishes_json_artifact:
-            metadata = {"provisional": workflow.provisional}
-            if workflow.round_limit_reached:
-                metadata["round_limit_reached"] = True
+            parts, metadata = analysis_artifact(workflow)
             await updater.add_artifact(
-                parts=[new_data_part(result.model_dump(mode="json"), media_type=JSON_OUTPUT_MODE)],
-                name="requirement-analysis",
+                parts=parts,
+                name=ANALYSIS_ARTIFACT_NAME,
                 metadata=metadata,
                 last_chunk=True,
             )
             event(
                 "task.artifact",
-                name="requirement-analysis",
+                name=ANALYSIS_ARTIFACT_NAME,
                 part_count=1,
                 provisional=workflow.provisional,
             )
-        completion = updater.new_agent_message(
-            parts=[
-                new_text_part(
-                    render_analysis_markdown(
-                        result, round_limit_reached=workflow.round_limit_reached
-                    ),
-                    MARKDOWN_OUTPUT_MODE,
-                )
-            ]
-        )
+        completion = updater.new_agent_message(parts=[completion_part(workflow)])
         await updater.complete(message=completion)
         event("task.state", state="TASK_STATE_COMPLETED")
         return "completed"
 
-    def cancel_waiting(self, task_id: str, context: ServerCallContext) -> None:
+    async def cancel_waiting(self, task_id: str, context: ServerCallContext) -> None:
+        if self._creation_receipt is not None:
+            # The PostgreSQL task cancellation write also cancels the workflow.
+            return
         owner = self._owner_resolver(context)
-        binding = self._workflows.get((owner, task_id))
+        binding = await self._store.find_task(owner, task_id)
         if binding is not None:
-            self._orchestrator.cancel_waiting(owner, binding.workflow_id)
+            await self._orchestrator.cancel_waiting(owner, binding.workflow_id)
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
         # The SDK cancels execute() after this hook publishes the terminal state.
         updater = _task_updater(context, event_queue)
-        self.cancel_waiting(updater.task_id, context.call_context)
+        await self.cancel_waiting(updater.task_id, context.call_context)
         await updater.cancel()
         event(
             "task.state",

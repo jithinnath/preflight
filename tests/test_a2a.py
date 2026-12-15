@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from functools import partial
 from importlib.metadata import version
 from unittest.mock import AsyncMock, Mock
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx2
 import jwt
@@ -30,6 +30,8 @@ from httpx import ASGITransport, AsyncClient
 from jwt.algorithms import RSAAlgorithm
 from openai.types.chat import ChatCompletionMessage, ChatCompletionMessageFunctionToolCall
 from openai.types.chat.chat_completion_message_function_tool_call import Function
+from sqlalchemy import event as sqlalchemy_event
+from sqlalchemy.exc import OperationalError
 
 from preflight.a2a import auth
 from preflight.a2a.auth import ForgeAuthConfig
@@ -42,6 +44,12 @@ from preflight.agent.models import AgentStatus, RepositoryEvidenceStatus
 from preflight.diagnostics import identifier
 from preflight.mcp.github import GitHubRepository
 from preflight.models import AnalysisResult, Requirement, RequirementAnalysis
+from preflight.persistence import (
+    PostgresWorkflowStore,
+    create_database_engine,
+    create_session_factory,
+)
+from preflight.persistence import workflow_store as postgres_workflows
 from preflight.tools.repository import RepositoryTools
 from preflight.workflow.models import WorkflowState
 from preflight.workflow.orchestrator import WorkflowOrchestrator
@@ -1403,8 +1411,8 @@ def workflow_app(tmp_path, monkeypatch):
         created = []
         create = store.create
 
-        def record(*args, **kwargs):
-            workflow = create(*args, **kwargs)
+        async def record(*args, **kwargs):
+            workflow = await create(*args, **kwargs)
             created.append((workflow.owner_id, workflow.id))
             return workflow
 
@@ -1534,7 +1542,7 @@ def test_multiple_rounds_and_provisional_limit(workflow_app, analysis_payload, p
             assert not waiting.get("artifacts")
         analyze.assert_awaited_once()
         [identity] = created
-        pending = store.get(*identity)
+        pending = asyncio.run(store.get(*identity))
         assert pending.state is WorkflowState.AWAITING_ANSWERS and not pending.rounds[0].answers
 
         first_reply = reply_to(task, "delivery-channel: Email\n1. Fifteen minutes")
@@ -1568,7 +1576,7 @@ def test_multiple_rounds_and_provisional_limit(workflow_app, analysis_payload, p
         {"reset-link-expiry": "Fifteen minutes", "delivery-channel": "Email"},
         {"rate-limit": "Ten per hour"},
     ]
-    assert store.get(*identity).state is WorkflowState.COMPLETED
+    assert asyncio.run(store.get(*identity)).state is WorkflowState.COMPLETED
 
 
 @pytest.mark.anyio
@@ -1591,9 +1599,9 @@ async def test_concurrent_continuations_cannot_answer_a_later_round(
             await admitted.wait()
         return await execute(self, context, updater, owner)
 
-    def record_admission(self, *args):
+    async def record_admission(self, *args):
         nonlocal admissions
-        context = admit(self, *args)
+        context = await admit(self, *args)
         admissions += 1
         if admissions == 2:
             admitted.set()
@@ -1620,7 +1628,7 @@ async def test_concurrent_continuations_cannot_answer_a_later_round(
             )
         assert analyze.await_count == 2
         [identity] = created
-        snapshot = store.get(*identity)
+        snapshot = await store.get(*identity)
         assert snapshot.rounds[0].answers[0].text == "15 minutes"
         assert not snapshot.rounds[1].answers
         assert "error" in (await rpc(client, "SendMessage", reply_to(task, "15 minutes"))).json()
@@ -1698,13 +1706,13 @@ async def test_follow_up_on_parked_or_running_workflow(
             completed = response.json()["result"]["task"]
             assert completed["status"]["state"] == "TASK_STATE_COMPLETED"
             assert (completed["id"], completed["contextId"]) == (task["id"], task["contextId"])
-            assert store.get(*identity).state is WorkflowState.COMPLETED
+            assert (await store.get(*identity)).state is WorkflowState.COMPLETED
             assert calls == 2
             return
 
         cancelled = await rpc(client, "CancelTask", {"id": task["id"]})
         assert cancelled.json()["result"]["status"]["state"] == "TASK_STATE_CANCELED"
-        assert store.get(*identity).state is WorkflowState.CANCELLED
+        assert (await store.get(*identity)).state is WorkflowState.CANCELLED
         assert "error" in (await rpc(client, "SendMessage", params)).json()
         assert closed.is_set() == (when == "running")
         assert calls == (2 if when == "running" else 1)
@@ -1734,6 +1742,357 @@ def test_clarification_resume_failure_is_terminal(workflow_app, analysis_payload
         assert "error" in rpc(client, "SendMessage", reply_to(task, "15 minutes")).json()
 
     [identity] = created
-    assert store.get(*identity).state is WorkflowState.FAILED
+    assert asyncio.run(store.get(*identity)).state is WorkflowState.FAILED
     assert analyze.await_count == 2
     assert "private continuation failure" not in caplog.text
+
+
+def test_postgres_cli_requires_database_url(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///invalid")
+    run = Mock()
+    monkeypatch.setattr("preflight.a2a.server.uvicorn.run", run)
+    with pytest.raises(SystemExit) as error:
+        main(["--repo", str(tmp_path), "--persistence", "postgres"])
+    assert error.value.code == 2
+    assert "DATABASE_URL must be a PostgreSQL URL" in capsys.readouterr().err
+    run.assert_not_called()
+
+
+def test_postgres_cli_startup_failure_disposes_engine(tmp_path, postgres_url, monkeypatch, caplog):
+    missing_database = f"preflight_test_missing_{uuid4().hex}"
+    url = postgres_url.set(database=missing_database)
+    monkeypatch.setenv("DATABASE_URL", url.render_as_string(hide_password=False))
+    run = Mock()
+    monkeypatch.setattr("preflight.a2a.server.uvicorn.run", run)
+    engine = create_database_engine(url)
+    disposed = Mock()
+    sqlalchemy_event.listen(engine.sync_engine, "engine_disposed", disposed)
+    factory = Mock(return_value=engine)
+    monkeypatch.setattr("preflight.a2a.server.create_database_engine", factory)
+
+    assert main(["--repo", str(tmp_path), "--persistence", "postgres"]) == 0
+    assert run.call_args.kwargs["workers"] == 1
+    assert not factory.called
+    with (
+        pytest.raises(RuntimeError, match="PostgreSQL startup check failed") as error,
+        LOCAL_CLIENT(run.call_args.args[0]),
+    ):
+        pytest.fail("Starting with a missing PostgreSQL database should fail.")
+    factory.assert_called_once_with(url)
+    disposed.assert_called_once_with(engine.sync_engine)
+    assert missing_database not in str(error.value) and missing_database not in caplog.text
+
+
+@pytest.mark.parametrize("profile", [OutputProfile.STANDARD, OutputProfile.JIRA])
+def test_postgres_forge_task_resumes_across_app_recreation(
+    tmp_path, postgres_url, profile, fit, jwks, analysis_payload, monkeypatch
+):
+    paused = result_for(analysis_payload, analysis_payload["clarification_questions"])
+    complete = result_for(analysis_payload, [])
+    analyze = AsyncMock(side_effect=[paused, paused, complete])
+    monkeypatch.setattr("preflight.a2a.server.analyze_requirement", analyze)
+    engines = []
+    disposed = []
+
+    def record_engine(url):
+        engine = create_database_engine(url)
+        engines.append(engine.sync_engine)
+        sqlalchemy_event.listen(engine.sync_engine, "engine_disposed", disposed.append)
+        return engine
+
+    monkeypatch.setattr("preflight.a2a.server.create_database_engine", record_engine)
+
+    def client():
+        app = create_app(
+            RepositoryTools(tmp_path),
+            advertised_url=URL,
+            persistence="postgres",
+            database_url=postgres_url,
+            forge_auth=ForgeAuthConfig(APP_ID, frozenset({INSTALLATION_A, INSTALLATION_B})),
+            output_profile=profile,
+        )
+        return TestClient(app, headers=bearer(fit()))
+
+    initial = message([{"text": "Plan reset"}]) | {
+        "metadata": {"owner": INSTALLATION_B},
+    }
+    with client() as first:
+        published = stream_results(rpc(first, "SendStreamingMessage", {"message": initial}))
+        task = published[0]["task"]
+        assert published[-1]["statusUpdate"]["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+    assert len(engines) == 1 and engines == disposed
+    task_id = task["id"]
+
+    first_reply = reply_to(task, "15 minutes")
+    second_reply = reply_to(task, "30 minutes", reply_id="next-round")
+    with client() as second:
+        status = rpc(second, "GetTask", {"id": task_id}).json()["result"]["status"]
+        assert status["state"] == "TASK_STATE_INPUT_REQUIRED"
+        foreign = bearer(fit(INSTALLATION_B))
+        for method in ("GetTask", "CancelTask"):
+            response = rpc(second, method, {"id": task_id}, headers=foreign)
+            assert response.json()["error"]["code"] == -32001
+        assert rpc(second, "SendMessage", first_reply, headers=foreign).json()["error"]["code"] == (
+            -32001
+        )
+        denied = rpc(second, "SubscribeToTask", {"id": task_id}, headers=foreign)
+        assert '"code":-32001' in denied.text.replace(" ", "")
+        listed = rpc(second, "ListTasks", {"contextId": task["contextId"]}, headers=foreign)
+        assert listed.json()["result"]["tasks"] == []
+        asserted_owner = rpc(
+            second, "GetTask", {"id": task_id, "tenant": INSTALLATION_A}, headers=foreign
+        )
+        assert asserted_owner.json()["error"]["code"] == -32602
+        resumed = rpc(second, "SendMessage", first_reply).json()["result"]["task"]
+        assert (resumed["id"], resumed["contextId"]) == (task_id, task["contextId"])
+        assert "round 2" in status_text(resumed)
+    assert analyze.await_count == 2
+
+    with client() as third:
+        assert "error" in rpc(third, "SendMessage", first_reply).json()
+        response = rpc(third, "SendMessage", second_reply).json()["result"]["task"]
+        assert response["status"]["state"] == "TASK_STATE_COMPLETED"
+        assert status_text(response) == render_analysis_markdown(complete)
+        if profile is OutputProfile.STANDARD:
+            [artifact] = response["artifacts"]
+            assert artifact["parts"][0]["data"] == complete.model_dump(mode="json")
+        else:
+            assert "artifacts" not in response
+        assert "error" in rpc(third, "SendMessage", second_reply).json()
+
+    with client() as fourth:
+        saved = rpc(fourth, "GetTask", {"id": task_id, "historyLength": 100}).json()["result"]
+        assert saved["status"] == response["status"]
+        assert saved.get("artifacts") == response.get("artifacts")
+        assert {entry["messageId"] for entry in saved["history"]} >= {
+            first_reply["message"]["messageId"],
+            second_reply["message"]["messageId"],
+        }
+        listed = rpc(
+            fourth, "ListTasks", {"contextId": task["contextId"], "includeArtifacts": True}
+        ).json()["result"]
+        assert [entry["id"] for entry in listed["tasks"]] == [task_id]
+    assert len(engines) == 4 and engines == disposed
+    assert analyze.await_count == 3
+    assert "15 minutes" in analyze.call_args.args[0].clarification_context
+
+
+@pytest.mark.anyio
+async def test_postgres_rejects_replay_of_queued_reply_after_restart(
+    tmp_path, postgres_url, analysis_payload, monkeypatch
+):
+    paused = result_for(analysis_payload, analysis_payload["clarification_questions"])
+    analyze = AsyncMock(side_effect=[paused, paused, result_for(analysis_payload, [])])
+    monkeypatch.setattr("preflight.a2a.server.analyze_requirement", analyze)
+    entered = asyncio.Event()
+    duplicate_admitted = asyncio.Event()
+    original = PreFlightAgentExecutor._continue
+    reserve = PostgresWorkflowStore.reserve_reply
+
+    async def wait_for_second_reply(self, context, updater, owner):
+        if not entered.is_set():
+            entered.set()
+            await duplicate_admitted.wait()
+        return await original(self, context, updater, owner)
+
+    async def reserve_admission(self, owner_id, reply):
+        accepted = await reserve(self, owner_id, reply)
+        if reply.reply_id == "queued-reply":
+            duplicate_admitted.set()
+        return accepted
+
+    monkeypatch.setattr(PreFlightAgentExecutor, "_continue", wait_for_second_reply)
+    monkeypatch.setattr(PostgresWorkflowStore, "reserve_reply", reserve_admission)
+
+    def app():
+        return create_app(
+            RepositoryTools(tmp_path),
+            advertised_url=URL,
+            persistence="postgres",
+            database_url=postgres_url,
+        )
+
+    first = app()
+    async with (
+        asyncio.timeout(10),
+        first.router.lifespan_context(first),
+        AsyncClient(transport=ASGITransport(app=first), base_url=URL) as client,
+    ):
+        initial = await rpc(client, "SendMessage", {"message": message([{"text": "Plan"}])})
+        task = initial.json()["result"]["task"]
+        winning = reply_to(task, "15 minutes")
+        queued = reply_to(task, "30 minutes", reply_id="queued-reply")
+        async with asyncio.TaskGroup() as group:
+            group.create_task(rpc(client, "SendMessage", winning))
+            await entered.wait()
+            group.create_task(rpc(client, "SendMessage", queued))
+        saved = (await rpc(client, "GetTask", {"id": task["id"], "historyLength": 100})).json()[
+            "result"
+        ]
+        assert saved["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
+        assert "queued-reply" not in {entry["messageId"] for entry in saved["history"]}
+        assert analyze.await_count == 2
+
+    second = app()
+    async with (
+        asyncio.timeout(10),
+        second.router.lifespan_context(second),
+        AsyncClient(transport=ASGITransport(app=second), base_url=URL) as client,
+    ):
+        assert "already been used" in (await rpc(client, "SendMessage", queued)).text
+        assert "already been used" in (await rpc(client, "SendMessage", winning)).text
+        assert analyze.await_count == 2
+        reply = reply_to(task, "20 minutes", reply_id="new-reply")
+        matches = [
+            response.json()
+            for response in await asyncio.gather(
+                *(rpc(client, "SendMessage", reply) for _ in range(2))
+            )
+        ]
+        assert any(
+            response.get("result", {}).get("task", {}).get("status", {}).get("state")
+            == "TASK_STATE_COMPLETED"
+            for response in matches
+        )
+        persisted = (await rpc(client, "GetTask", {"id": task["id"], "historyLength": 100})).json()[
+            "result"
+        ]
+        assert [entry["messageId"] for entry in persisted["history"]].count("new-reply") == 1
+    assert analyze.await_count == 3
+
+
+@pytest.mark.anyio
+async def test_postgres_can_retry_same_reply_after_rolled_back_claim(
+    tmp_path, postgres_url, analysis_payload, monkeypatch
+):
+    analyze = AsyncMock(
+        side_effect=[
+            result_for(analysis_payload, analysis_payload["clarification_questions"]),
+            result_for(analysis_payload, []),
+        ]
+    )
+    monkeypatch.setattr("preflight.a2a.server.analyze_requirement", analyze)
+    persist = postgres_workflows.apply_workflow_event
+
+    async def abort(session, current, event):
+        await persist(session, current, event)
+        raise OperationalError("simulated failure", None, Exception())
+
+    def app():
+        return create_app(
+            RepositoryTools(tmp_path),
+            advertised_url=URL,
+            persistence="postgres",
+            database_url=postgres_url,
+        )
+
+    first = app()
+    async with (
+        asyncio.timeout(10),
+        first.router.lifespan_context(first),
+        AsyncClient(transport=ASGITransport(app=first), base_url=URL) as client,
+    ):
+        initial = await rpc(client, "SendMessage", {"message": message([{"text": "Plan"}])})
+        task = initial.json()["result"]["task"]
+        reply = reply_to(task, "15 minutes", reply_id="retry-after-rollback")
+        with monkeypatch.context() as patch:
+            patch.setattr(postgres_workflows, "apply_workflow_event", abort)
+            await rpc(client, "SendMessage", reply)
+        saved = (await rpc(client, "GetTask", {"id": task["id"], "historyLength": 100})).json()[
+            "result"
+        ]
+        assert saved["status"] == task["status"]
+        assert "retry-after-rollback" not in {
+            entry["messageId"] for entry in saved.get("history", [])
+        }
+        assert analyze.await_count == 1
+
+    second = app()
+    async with (
+        asyncio.timeout(10),
+        second.router.lifespan_context(second),
+        AsyncClient(transport=ASGITransport(app=second), base_url=URL) as client,
+    ):
+        response = await rpc(client, "SendMessage", reply)
+        assert response.json()["result"]["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert analyze.await_count == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("interleave", ["before_claim", "during_analysis", "after_restart"])
+async def test_postgres_cancel_and_resume_interleavings(
+    tmp_path, postgres_url, engine, analysis_payload, monkeypatch, interleave
+):
+    paused = result_for(analysis_payload, analysis_payload["clarification_questions"])
+    claim_started = asyncio.Event()
+    analysis_started = asyncio.Event()
+    analysis_closed = asyncio.Event()
+    claim = PostgresWorkflowStore.claim_reply
+    calls = 0
+
+    async def delay_claim(self, owner_id, reply, submission):
+        if interleave == "before_claim":
+            claim_started.set()
+            await asyncio.Future()
+        return await claim(self, owner_id, reply, submission)
+
+    async def analyze(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return paused
+        analysis_started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            analysis_closed.set()
+
+    monkeypatch.setattr("preflight.a2a.server.analyze_requirement", analyze)
+    monkeypatch.setattr(PostgresWorkflowStore, "claim_reply", delay_claim)
+
+    def app():
+        return create_app(
+            RepositoryTools(tmp_path),
+            advertised_url=URL,
+            persistence="postgres",
+            database_url=postgres_url,
+        )
+
+    async def cancel(client, task):
+        response = await rpc(client, "CancelTask", {"id": task["id"]})
+        assert response.json()["result"]["status"]["state"] == "TASK_STATE_CANCELED"
+        assert "error" in (await rpc(client, "SendMessage", reply_to(task, "Next"))).json()
+
+    first = app()
+    async with (
+        asyncio.timeout(10),
+        first.router.lifespan_context(first),
+        AsyncClient(transport=ASGITransport(app=first), base_url=URL) as client,
+    ):
+        initial = await rpc(client, "SendMessage", {"message": message([{"text": "Plan"}])})
+        task = initial.json()["result"]["task"]
+        if interleave != "after_restart":
+            async with asyncio.TaskGroup() as group:
+                group.create_task(rpc(client, "SendMessage", reply_to(task, "15 minutes")))
+                await (claim_started if interleave == "before_claim" else analysis_started).wait()
+                await cancel(client, task)
+
+    second = app()
+    async with (
+        asyncio.timeout(10),
+        second.router.lifespan_context(second),
+        AsyncClient(transport=ASGITransport(app=second), base_url=URL) as client,
+    ):
+        if interleave == "after_restart":
+            await cancel(client, task)
+        saved = (await rpc(client, "GetTask", {"id": task["id"]})).json()["result"]
+        assert saved["status"]["state"] == "TASK_STATE_CANCELED"
+
+    workflows = PostgresWorkflowStore(create_session_factory(engine))
+    binding = await workflows.find_task("local", task["id"])
+    assert binding is not None and binding.context_id == task["contextId"]
+    workflow = await workflows.get("local", binding.workflow_id)
+    assert workflow.state is WorkflowState.CANCELLED
+    assert bool(workflow.rounds[0].answers) == (interleave == "during_analysis")
+    assert analysis_closed.is_set() == (interleave == "during_analysis")
+    assert calls == (2 if interleave == "during_analysis" else 1)
