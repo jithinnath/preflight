@@ -19,8 +19,8 @@ async def test_round_reserves_one_finalization_window(
     result = object()
 
     async def analyze(*args, window, **kwargs):
-        assert window.deadline - window.started == round_seconds
-        assert window.deadline - window.cutoff == reserved_seconds
+        assert window.deadline - window.started == pytest.approx(round_seconds)
+        assert window.deadline - window.cutoff == pytest.approx(reserved_seconds)
         return result
 
     monkeypatch.setattr("preflight.runtime._analyze", analyze)

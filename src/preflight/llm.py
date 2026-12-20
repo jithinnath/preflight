@@ -269,12 +269,13 @@ class LLMClient:
                 if isinstance(plan, BudgetRejection):
                     raise self._budget_error(plan, phase, "dispatch", fallback=True)
             now = loop.time()
-            attempt_deadline = now + (self._finalization_timeout if finalizing else self._timeout)
+            timeout = float(self._finalization_timeout if finalizing else self._timeout)
+            attempt_deadline = now + timeout
             if round_deadline is not None:
                 if now >= round_deadline:
                     raise LLMRequestError(AnalysisFailure.ANALYSIS_TIMEOUT)
+                timeout = min(timeout, round_deadline - now)
                 attempt_deadline = min(attempt_deadline, round_deadline)
-            timeout = attempt_deadline - now
             # LiteLLM consumes the body timeout separately from the SDK transport timeout.
             # Leave time for the gateway to return an upstream timeout response.
             gateway_options = {"timeout": timeout - min(5, timeout / 2)} if finalizing else None

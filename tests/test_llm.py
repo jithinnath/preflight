@@ -196,6 +196,8 @@ async def test_fallback_preserves_tool_and_schema_options(
     openai, monkeypatch, analysis_payload, caplog
 ):
     monkeypatch.setenv("LLM_FALLBACK_MODEL", "preflight-fallback")
+    # Adding then subtracting this clock value rounds both configured durations.
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: 46.1)
     caplog.set_level("INFO")
     create = openai.return_value.chat.completions.create
     tool_call = SimpleNamespace(
