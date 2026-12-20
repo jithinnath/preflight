@@ -114,26 +114,31 @@ reconciles interrupted work on startup and requires a sole backend worker
 for the database. Take a database backup before a schema-changing release.
 [Railway deployment lifecycle](https://docs.railway.com/deployments/reference)
 
-### v0.9.1 structured-finalization hotfix
+### v0.9.2 structured-finalization hotfix
 
-After approval, use a clean checkout of the reviewed `v0.9.1` tag. Run the
-[isolated gateway regression](repository-onboarding.md#recreate-the-development-litellm-container)
-before rollout. The test uses the pinned LiteLLM 1.108.32 image, the
-production launcher and a loopback OpenRouter stub.
-Verify that production uses that gateway build on the private network with
-both existing aliases, the 25-second deployment settings and the privacy
-flags. Reuse the verified gateway. If its build or configuration differs,
-verify the pinned configuration and deploy it first using the commands above.
+The [isolated gateway regression](repository-onboarding.md#recreate-the-development-litellm-container)
+validated the existing LiteLLM 1.108.32 build, production launcher and gateway
+configuration against a loopback OpenRouter stub. Reuse the verified production
+gateway on the private network with both aliases, the 25-second deployment
+settings and the privacy flags.
+
+After approval, run these commands from the existing PreFlight checkout to
+create a clean worktree from the release tag and link it to production.
+
+```sh
+git fetch origin tag v0.9.2
+git worktree add --detach ../preflight-v0.9.2 v0.9.2
+cd ../preflight-v0.9.2
+railway link --project preflight --environment production
+```
 
 In the Railway production dashboard, check the API settings against the
 values above. The default finalization value can be set explicitly with
 `LLM_FINALIZATION_TIMEOUT_SECONDS=60`. Drain active Jira analyses in the
 maintenance window and remove the active API deployment as described above.
-From the tagged checkout, link to the existing production environment and
-upload the API.
+From the tagged worktree, upload the API.
 
 ```sh
-railway link
 railway up --service preflight-api --environment production
 railway deployment list --service preflight-api --environment production --limit 1
 ```
@@ -147,7 +152,7 @@ railway ssh --service preflight-api --environment production -- \
   'python -c "from importlib.metadata import version; print(version(\"preflight\"))"'
 ```
 
-Expect `0.9.1` and Alembic revision `0006_onboarding_revision (head)`.
+Expect `0.9.2` and Alembic revision `0006_onboarding_revision (head)`.
 The hotfix uses the existing Forge installation. With separate approval for
 paid inference, assign an authorized Jira smoke issue and inspect the final
 task state, `llm.attempt_failed` phase and timeout source if present,
