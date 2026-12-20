@@ -774,7 +774,7 @@ async def test_runtime_releases_resources_before_publishing_each_round(monkeypat
     async def close_client():
         await record_cleanup("llm")
 
-    def create_client():
+    def create_client(*, deadline):
         client = Mock(
             complete=AsyncMock(
                 return_value=ChatCompletionMessage(role="assistant", content="Investigated.")

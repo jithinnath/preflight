@@ -353,7 +353,7 @@ async def test_concurrent_managed_runs_isolate_credentials_and_sessions(
         registries[wire_for_task()] = registry
         return registry
 
-    def model_for_run():
+    def model_for_run(*, deadline):
         wire = wire_for_task()
         repo = repositories[wire]
         wire.result = {"content": [{"type": "text", "text": f"README for {repo.repo}"}]}

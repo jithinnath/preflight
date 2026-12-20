@@ -59,6 +59,10 @@ def llm_limit(name: str, default: int, minimum: int, maximum: int) -> int:
     raise LLMError(f"{name} must be an integer between {minimum} and {maximum}.")
 
 
+def finalization_timeout_seconds() -> int:
+    return llm_limit("LLM_FINALIZATION_TIMEOUT_SECONDS", 60, 1, 120)
+
+
 def _usd(name: str, default: str, maximum: int) -> Decimal:
     setting = os.getenv(name, default)
     if re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,6})?", setting) and (
@@ -121,7 +125,7 @@ def _is_list(value: object) -> TypeGuard[Sequence[object]]:
 
 
 class LLMClient:
-    def __init__(self) -> None:
+    def __init__(self, *, deadline: float | None = None) -> None:
         settings = {
             name: os.getenv(name, "").strip()
             for name in ("LLM_BASE_URL", "LITELLM_MASTER_KEY", "LLM_MODEL")
@@ -157,6 +161,8 @@ class LLMClient:
         if self.fallback_model == self.model:
             raise LLMError("LLM_FALLBACK_MODEL must be a distinct LiteLLM model alias.")
         self._timeout = llm_limit("LLM_REQUEST_TIMEOUT_SECONDS", 30, 1, 120)
+        self._finalization_timeout = finalization_timeout_seconds()
+        self._deadline = deadline
         self._max_fallbacks = llm_limit("LLM_MAX_FALLBACK_ATTEMPTS", 4, 0, 16)
         self._max_tokens = llm_limit("LLM_MAX_OUTPUT_TOKENS", 4096, MIN_COMPLETION_TOKENS, 32768)
         self._budget = InferenceBudget(
@@ -236,6 +242,9 @@ class LLMClient:
         primary_failure = None
         prompt = estimate_prompt(messages, options)
         delay_before_attempt = 0.0
+        finalizing = phase == "finalization"
+        round_deadline = self._deadline if finalizing else None
+        loop = asyncio.get_running_loop()
         for attempt, model in enumerate((self.model, self.fallback_model), start=1):
             fallback = attempt == 2
             plan = self._budget.plan(
@@ -259,6 +268,16 @@ class LLMClient:
                 )
                 if isinstance(plan, BudgetRejection):
                     raise self._budget_error(plan, phase, "dispatch", fallback=True)
+            now = loop.time()
+            attempt_deadline = now + (self._finalization_timeout if finalizing else self._timeout)
+            if round_deadline is not None:
+                if now >= round_deadline:
+                    raise LLMRequestError(AnalysisFailure.ANALYSIS_TIMEOUT)
+                attempt_deadline = min(attempt_deadline, round_deadline)
+            timeout = attempt_deadline - now
+            # LiteLLM consumes the body timeout separately from the SDK transport timeout.
+            # Leave time for the gateway to return an upstream timeout response.
+            gateway_options = {"timeout": timeout - min(5, timeout / 2)} if finalizing else None
             reservation = plan
             self._budget.reserve(reservation, fallback=fallback)
 
@@ -266,11 +285,13 @@ class LLMClient:
             usage: object = None
             category: str | None = "unexpected_failure"
             try:
-                async with asyncio.timeout(self._timeout):
+                async with asyncio.timeout_at(attempt_deadline):
                     response = await self.client.chat.completions.create(
                         model=model,
                         messages=messages,
                         max_completion_tokens=reservation.completion,
+                        timeout=timeout,
+                        extra_body=gateway_options,
                         **options,
                     )
                 usage = getattr(response, "usage", None)
@@ -284,7 +305,18 @@ class LLMClient:
                 event(
                     "llm.attempt_failed",
                     level=logging.WARNING,
+                    phase=phase,
                     category=failure.value,
+                    http_status=exc.status_code if isinstance(exc, APIStatusError) else None,
+                    timeout_source=(
+                        "wall_clock"
+                        if isinstance(exc, TimeoutError)
+                        else "sdk"
+                        if isinstance(exc, APITimeoutError)
+                        else "gateway"
+                        if failure is AnalysisFailure.TIMEOUT
+                        else None
+                    ),
                     attempt=attempt,
                     elapsed_ms=elapsed_ms(started),
                 )
@@ -329,6 +361,7 @@ class LLMClient:
                 or self._budget.fallback_requests >= self._max_fallbacks
                 or delay is None
                 or delay > _MAX_RETRY_AFTER_SECONDS
+                or (round_deadline is not None and loop.time() + delay >= round_deadline)
             ):
                 raise LLMRequestError(primary_failure)
             delay_before_attempt = delay

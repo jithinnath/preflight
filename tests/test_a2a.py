@@ -2207,7 +2207,7 @@ async def test_managed_rounds_use_scoped_runtime_and_rotated_pat(
         )
 
     monkeypatch.setattr(runtime, "connect_github_tools", github)
-    monkeypatch.setattr(runtime, "LLMClient", lambda: Mock(aclose=AsyncMock()))
+    monkeypatch.setattr(runtime, "LLMClient", Mock(return_value=Mock(aclose=AsyncMock())))
     monkeypatch.setattr(runtime, "RequirementAnalyzer", lambda *_: Mock(analyze=analyze))
     async with managed.client() as first, managed.client(managed.owner_b) as second:
         results = await asyncio.gather(

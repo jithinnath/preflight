@@ -9,6 +9,45 @@ from preflight.tools.repository import RepositoryTools
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("round_seconds", "reserved_seconds"), [(180, 60), (80, 40)])
+async def test_round_reserves_one_finalization_window(
+    tmp_path, monkeypatch, round_seconds, reserved_seconds
+):
+    monkeypatch.setenv("LLM_REQUEST_TIMEOUT_SECONDS", "30")
+    monkeypatch.setenv("LLM_FINALIZATION_TIMEOUT_SECONDS", "60")
+    monkeypatch.setenv("LLM_ANALYSIS_TIMEOUT_SECONDS", str(round_seconds))
+    result = object()
+
+    async def analyze(*args, window, **kwargs):
+        assert window.deadline - window.started == round_seconds
+        assert window.deadline - window.cutoff == reserved_seconds
+        return result
+
+    monkeypatch.setattr("preflight.runtime._analyze", analyze)
+    assert (
+        await analyze_requirement(
+            Requirement(description="Synthetic requirement"), RepositoryTools(tmp_path), 8
+        )
+        is result
+    )
+
+
+@pytest.mark.anyio
+async def test_round_preserves_timeout_from_analysis_before_its_deadline(tmp_path, monkeypatch):
+    failure = TimeoutError("synthetic analysis timeout")
+
+    async def analyze(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr("preflight.runtime._analyze", analyze)
+    with pytest.raises(TimeoutError) as error:
+        await analyze_requirement(
+            Requirement(description="Synthetic requirement"), RepositoryTools(tmp_path), 3
+        )
+    assert error.value is failure
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("outcome", ["success", "failure", "cancellation"])
 async def test_analysis_capacity_is_process_wide_and_released(tmp_path, monkeypatch, outcome):
     monkeypatch.setenv("LLM_MAX_CONCURRENT_ANALYSES", "2")

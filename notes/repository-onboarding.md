@@ -279,8 +279,9 @@ charges to differ from the application estimate, including amounts billed
 after PreFlight stops waiting. See the [runtime limitations](technical-debt.md#model-availability-and-usage).
 
 The interceptor verifies that both aliases send `require_parameters: true`
-and `data_collection: deny` on the outgoing OpenRouter request. An interception
-pass verifies the gateway payload. Review actual endpoint eligibility,
+and `data_collection: deny` on the outgoing OpenRouter request. It also verifies
+that a silent upstream trips the investigation gateway timeout and that both
+aliases accept the longer finalization timeout. Review actual endpoint eligibility,
 workspace settings and tenant authorization before private repository use.
 Check Zero Data Retention separately if the repository requires it. For
 projects with existing grants, review whether those authorizations cover

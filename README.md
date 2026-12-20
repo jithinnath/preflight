@@ -29,9 +29,13 @@ For a hosted proxy, use its HTTPS URL and configured model aliases.
 PreFlight makes one primary request per model turn. The OpenAI client and
 LiteLLM proxy both have retries disabled. Keep one deployment per alias,
 disable automatic gateway fallback chains and leave `drop_params: false` so
-unsupported options surface as errors. Each checked-in deployment has a
-25-second timeout. Keep each gateway deployment's timeout below the
-PreFlight per-attempt timeout so the gateway can return its own error.
+unsupported options surface as errors. Each checked-in deployment uses a
+25-second upstream HTTP timeout for investigation. For structured
+finalization, PreFlight sends a LiteLLM request timeout of 55 seconds when the
+full 60-second attempt is available. The finalization gateway timeout and
+attempt limit decrease when less round time remains. The gateway timeout bounds
+individual HTTP operations such as reads. PreFlight enforces the attempt's
+wall-clock limit.
 [LiteLLM routing settings](https://docs.litellm.ai/docs/router/api_reference/configuration)
 
 Enable the checked-in alternate in PreFlight with `LLM_MODEL=preflight-default`
@@ -58,10 +62,13 @@ validation failures stop immediately. PreFlight honors `Retry-After` in seconds
 or HTTP-date form and skips fallback when the wait exceeds five seconds. When
 both attempts fail, Jira receives fixed guidance for the primary failure.
 Diagnostics record the category, attempt number and elapsed milliseconds.
+Request failures also record the phase, HTTP status and timeout source when
+available.
 
 | PreFlight environment variable | Default | Scope and allowed range |
 | --- | --- | --- |
-| `LLM_REQUEST_TIMEOUT_SECONDS` | 30 | Wall-clock limit per gateway attempt, 1–120 seconds. |
+| `LLM_REQUEST_TIMEOUT_SECONDS` | 30 | Wall-clock limit per investigation attempt, 1–120 seconds. |
+| `LLM_FINALIZATION_TIMEOUT_SECONDS` | 60 | Wall-clock limit per structured-finalization attempt on either model, 1–120 seconds. The attempt cannot outlast the round deadline. |
 | `LLM_ANALYSIS_TIMEOUT_SECONDS` | 180 | Per analysis round, including MCP setup and cleanup, tool calls, model requests and Retry-After waits. 1–600 seconds. |
 | `LLM_MAX_PRIMARY_REQUESTS` | 16 | Primary model calls per analysis round, 2–64. Reserves one call for finalization and caps investigation even if `--max-iterations` is higher. |
 | `LLM_MAX_FALLBACK_ATTEMPTS` | 4 | Alternate calls per analysis round, 0–16. |
@@ -87,10 +94,13 @@ and cached input tokens are tracked as subsets of reported totals.
 
 Investigation keeps enough projected input, completion and cost for a primary
 structured finalization request using the latest affordable evidence. It also
-leaves the lesser of one request timeout and half the round timeout for
-finalization. If another investigation attempt or a new tool reply would exceed
-the available budget, finalization uses the evidence that fits and produces a
-provisional result. Genuine blocking questions still pause the task.
+leaves the lesser of one finalization timeout and half the round timeout for
+finalization. Fallback uses the time, request allowance and inference budget
+left after settling the primary attempt. A Retry-After wait must fit within
+the existing round deadline. If another investigation attempt or a new tool
+reply would exceed the available budget, finalization uses the evidence that
+fits and produces a provisional result. Genuine blocking questions still
+pause the task.
 Clarification replies start a fresh round with a fresh budget. If finalization
 cannot produce a valid result, the existing failure path applies.
 

@@ -10,7 +10,7 @@ from preflight.agent.models import ToolExecutionEvent
 from preflight.agent.runner import AgentRunner, InvestigationWindow
 from preflight.analyzer import RequirementAnalyzer
 from preflight.diagnostics import elapsed_ms, event
-from preflight.llm import LLMClient, LLMRequestError, llm_limit
+from preflight.llm import LLMClient, LLMRequestError, finalization_timeout_seconds, llm_limit
 from preflight.mcp.github import (
     ENVIRONMENT_GITHUB_AUTH,
     EnvironmentGitHubAuth,
@@ -45,7 +45,7 @@ async def analyze_requirement(
         raise ValueError("GitHub authentication requires a GitHub repository.")
 
     seconds = llm_limit("LLM_ANALYSIS_TIMEOUT_SECONDS", 180, 1, 600)
-    request_seconds = llm_limit("LLM_REQUEST_TIMEOUT_SECONDS", 30, 1, 120)
+    finalization_seconds = finalization_timeout_seconds()
     max_requests = llm_limit("LLM_MAX_PRIMARY_REQUESTS", 16, 2, 64)
     max_concurrent = llm_limit("LLM_MAX_CONCURRENT_ANALYSES", 2, 1, 64)
     global _active_analyses
@@ -56,9 +56,9 @@ async def analyze_requirement(
 
     started = monotonic()
     window = InvestigationWindow(
-        asyncio.get_running_loop().time(), seconds, min(request_seconds, seconds / 2)
+        asyncio.get_running_loop().time(), seconds, min(finalization_seconds, seconds / 2)
     )
-    deadline = asyncio.timeout_at(window.started + seconds)
+    deadline = asyncio.timeout_at(window.deadline)
     try:
         async with deadline:
             return await _analyze(
@@ -106,7 +106,7 @@ async def _analyze(
             )
         else:
             register_repository_tools(registry, repository)
-        llm = LLMClient()
+        llm = LLMClient(deadline=window.deadline)
         stack.push_async_callback(llm.aclose)
         if mcp_stdio is not None:
             await stack.enter_async_context(connect_stdio_tools(registry, *mcp_stdio))

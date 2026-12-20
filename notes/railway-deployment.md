@@ -57,8 +57,13 @@ startup command sets `FORGE_ENVIRONMENT_TYPE=PRODUCTION` and leaves
 `FORGE_INSTALLATION_IDS` unset for dynamic onboarding. It starts the API with
 `--max-iterations 8` and sets `LLM_MAX_OUTPUT_TOKENS=8192`,
 `LLM_MODEL=preflight-default` and `LLM_FALLBACK_MODEL=preflight-fallback`.
+It defaults `LLM_FINALIZATION_TIMEOUT_SECONDS` to 60. Use 30 seconds for
+`LLM_REQUEST_TIMEOUT_SECONDS` and 180 seconds for
+`LLM_ANALYSIS_TIMEOUT_SECONDS`. The gateway's 25-second deployment timeout
+applies to investigation. The API requests up to 55 seconds from LiteLLM for
+each finalization attempt, subject to the remaining round time.
 The [round budgets and finalization reservations](../README.md#model-limits-and-fallback)
-apply. Keep provider
+apply, including the $0.25 round cost budget. Keep provider
 credentials in the gateway and enter GitHub credentials through Jira
 project settings. [Railway reference variables](https://docs.railway.com/variables)
 
@@ -108,6 +113,46 @@ previous process is still running, even with overlap set to zero. PreFlight
 reconciles interrupted work on startup and requires a sole backend worker
 for the database. Take a database backup before a schema-changing release.
 [Railway deployment lifecycle](https://docs.railway.com/deployments/reference)
+
+### v0.9.1 structured-finalization hotfix
+
+After approval, use a clean checkout of the reviewed `v0.9.1` tag. Run the
+[isolated gateway regression](repository-onboarding.md#recreate-the-development-litellm-container)
+before rollout. The test uses the pinned LiteLLM 1.108.32 image, the
+production launcher and a loopback OpenRouter stub.
+Verify that production uses that gateway build on the private network with
+both existing aliases, the 25-second deployment settings and the privacy
+flags. Reuse the verified gateway. If its build or configuration differs,
+verify the pinned configuration and deploy it first using the commands above.
+
+In the Railway production dashboard, check the API settings against the
+values above. The default finalization value can be set explicitly with
+`LLM_FINALIZATION_TIMEOUT_SECONDS=60`. Drain active Jira analyses in the
+maintenance window and remove the active API deployment as described above.
+From the tagged checkout, link to the existing production environment and
+upload the API.
+
+```sh
+railway link
+railway up --service preflight-api --environment production
+railway deployment list --service preflight-api --environment production --limit 1
+```
+
+Wait for **Active**, then run the HTTPS, Forge authentication, database and
+private-gateway checks in the next section. Confirm the installed version
+from the backend without inference.
+
+```sh
+railway ssh --service preflight-api --environment production -- \
+  'python -c "from importlib.metadata import version; print(version(\"preflight\"))"'
+```
+
+Expect `0.9.1` and Alembic revision `0006_onboarding_revision (head)`.
+The hotfix uses the existing Forge installation. With separate approval for
+paid inference, assign an authorized Jira smoke issue and inspect the final
+task state, `llm.attempt_failed` phase and timeout source if present,
+and `llm.usage` totals. For a rollback, follow section 5 using `v0.9.0` and
+the existing gateway.
 
 ## 4. Verify HTTPS and deploy Forge
 

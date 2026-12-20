@@ -94,6 +94,8 @@ async def test_generate_requests_schema_and_parses_response(openai, analysis_pay
         model="test-model",
         messages=messages,
         max_completion_tokens=4096,
+        timeout=60.0,
+        extra_body={"timeout": 55.0},
         response_format={
             "type": "json_schema",
             "json_schema": {
@@ -211,6 +213,8 @@ async def test_fallback_preserves_tool_and_schema_options(
     calls = [entry.kwargs for entry in create.await_args_list]
     assert [entry.pop("model") for entry in calls] == ["test-model", "preflight-fallback"] * 2
     assert calls[0] == calls[1] and calls[2] == calls[3]
+    assert (calls[0]["timeout"], calls[0]["extra_body"]) == (30.0, None)
+    assert (calls[2]["timeout"], calls[2]["extra_body"]) == (60.0, {"timeout": 55.0})
     assert "tools" in calls[1] and "response_format" in calls[3]
     assert "llm.fallback_response" in caplog.text and "elapsed_ms" in caplog.text
     assert "private provider detail" not in caplog.text
@@ -307,6 +311,173 @@ async def test_client_wall_timeout_and_cancellation(openai, monkeypatch, cancel,
     assert Decimal(failed["estimated_cost_usd"]) > 0
 
 
+@pytest.mark.anyio
+async def test_finalization_wall_timeout_settles_primary_before_fallback(
+    openai, monkeypatch, analysis_payload, caplog
+):
+    caplog.set_level("INFO", logger="preflight.diagnostics")
+    monkeypatch.setenv("LLM_FINALIZATION_TIMEOUT_SECONDS", "1")
+    monkeypatch.setenv("LLM_FALLBACK_MODEL", "alternate")
+    monkeypatch.setenv("LLM_MAX_OUTPUT_TOKENS", "8192")
+    response = completion(json.dumps(analysis_payload))
+    response.usage = SimpleNamespace(prompt_tokens=600, completion_tokens=300, cost=0.001)
+
+    async def finalize(*, model, **kwargs):
+        if model == "test-model":
+            await asyncio.Future()
+        return response
+
+    create = openai.return_value.chat.completions.create
+    create.side_effect = finalize
+    async with asyncio.timeout(5):
+        result = await LLMClient().generate([], RequirementAnalysis)
+    assert result.model_dump() == analysis_payload
+    assert [call.kwargs["model"] for call in create.await_args_list] == ["test-model", "alternate"]
+    for call in create.await_args_list:
+        assert call.kwargs["timeout"] == 1
+        assert call.kwargs["extra_body"] == {"timeout": 0.5}
+        assert call.kwargs["max_completion_tokens"] == 8192
+    [failed, recovered] = usage_events(caplog)
+    assert failed["failure_category"] == "timeout"
+    [attempt_failure] = diagnostic_events(caplog, "llm.attempt_failed")
+    assert (attempt_failure["phase"], attempt_failure["timeout_source"]) == (
+        "finalization",
+        "wall_clock",
+    )
+    prompt = failed["estimated_prompt_tokens"]
+    assert failed["estimated_completion_tokens"] == 8192
+    assert (
+        Decimal(failed["estimated_cost_usd"])
+        == (Decimal(prompt) * Decimal("0.50") + 8192 * Decimal("2.00")) / 1_000_000
+    )
+    assert recovered["round_prompt_tokens"] == prompt + 600
+    assert recovered["round_completion_tokens"] == 8192 + 300
+    assert recovered["round_reported_cost_usd"] == "0.001"
+    assert Decimal(failed["round_outstanding_cost_usd"]) == 0
+    assert Decimal(recovered["round_outstanding_cost_usd"]) == 0
+    assert (recovered["primary_requests"], recovered["fallback_requests"]) == (1, 1)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("retry_after", ["0", "2"])
+async def test_finalization_respects_round_deadline(
+    openai, monkeypatch, tmp_path, caplog, retry_after
+):
+    caplog.set_level("INFO", logger="preflight.diagnostics")
+    monkeypatch.setenv("LLM_ANALYSIS_TIMEOUT_SECONDS", "1")
+    monkeypatch.setenv("LLM_MAX_PRIMARY_REQUESTS", "2")
+    monkeypatch.setenv("LLM_FALLBACK_MODEL", "alternate")
+
+    async def complete(*, model, timeout, extra_body, response_format=None, **kwargs):
+        if response_format is None:
+            assert timeout == 30 and extra_body is None
+            return read_file_response("README.md")
+        assert 0 < timeout < 1
+        assert extra_body == {"timeout": timeout / 2}
+        if model == "test-model":
+            raise provider_error(504, retry_after=retry_after)
+        await asyncio.Future()
+
+    (tmp_path / "README.md").write_text("Synthetic evidence")
+    create = openai.return_value.chat.completions.create
+    create.side_effect = complete
+    async with asyncio.timeout(5):
+        with pytest.raises(LLMRequestError) as error:
+            await analyze_requirement(
+                Requirement(description="Read README.md"), RepositoryTools(tmp_path), 8
+            )
+    retries = retry_after == "0"
+    expected = AnalysisFailure.ANALYSIS_TIMEOUT if retries else AnalysisFailure.TIMEOUT
+    assert error.value.category is expected
+    assert [call.kwargs["model"] for call in create.await_args_list] == (
+        ["test-model", "test-model", "alternate"] if retries else ["test-model", "test-model"]
+    )
+    assert "response_format" in create.await_args_list[1].kwargs
+    last = usage_events(caplog)[-1]
+    assert last["primary_requests"] == 2
+    assert last["fallback_requests"] == int(retries)
+    assert last["round_outstanding_prompt_tokens"] == 0
+    if retries:
+        assert create.await_args.kwargs["timeout"] < create.await_args_list[1].kwargs["timeout"]
+        assert last["failure_category"] == "cancelled"
+        assert last["estimated_completion_tokens"] == 4096
+
+
+@pytest.mark.parametrize("value", ["0", "121", "invalid"])
+def test_finalization_timeout_rejects_invalid_configuration(openai, monkeypatch, value):
+    monkeypatch.setenv("LLM_FINALIZATION_TIMEOUT_SECONDS", value)
+    with pytest.raises(LLMError, match="LLM_FINALIZATION_TIMEOUT_SECONDS must be an integer"):
+        LLMClient()
+    openai.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_expired_round_does_not_dispatch_finalization(openai):
+    llm = LLMClient(deadline=asyncio.get_running_loop().time() - 1)
+    with pytest.raises(LLMRequestError) as error:
+        await llm.generate([], RequirementAnalysis)
+    assert error.value.category is AnalysisFailure.ANALYSIS_TIMEOUT
+    openai.return_value.chat.completions.create.assert_not_awaited()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("header", ["invalid", "Thu, 01 Jan 1970 00:00:02"])
+async def test_finalization_retries_gateway_timeout_with_invalid_retry_after(
+    openai, monkeypatch, analysis_payload, caplog, header
+):
+    monkeypatch.setenv("LLM_FALLBACK_MODEL", "alternate")
+    sleep = AsyncMock()
+    monkeypatch.setattr("preflight.llm.asyncio.sleep", sleep)
+    create = openai.return_value.chat.completions.create
+    create.side_effect = [
+        provider_error(504, retry_after=header),
+        completion(json.dumps(analysis_payload)),
+    ]
+
+    result = await LLMClient().generate([], RequirementAnalysis)
+
+    assert result.model_dump() == analysis_payload
+    sleep.assert_awaited_once_with(0)
+    [failure] = diagnostic_events(caplog, "llm.attempt_failed")
+    assert (failure["phase"], failure["timeout_source"], failure["http_status"]) == (
+        "finalization",
+        "gateway",
+        504,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("shared_limit", ["fallback_requests", "completion_tokens"])
+async def test_finalization_rechecks_shared_limits_after_retry_wait(
+    openai, monkeypatch, analysis_payload, shared_limit
+):
+    monkeypatch.setenv("LLM_FALLBACK_MODEL", "alternate")
+    response = completion(json.dumps(analysis_payload))
+    timeout_error = provider_error(504, retry_after="2")
+    create = openai.return_value.chat.completions.create
+    if shared_limit == "fallback_requests":
+        monkeypatch.setenv("LLM_MAX_FALLBACK_ATTEMPTS", "1")
+        create.side_effect = [timeout_error, provider_error(503), response]
+        expected = AnalysisFailure.TIMEOUT
+        models = ["test-model", "test-model", "alternate"]
+    else:
+        monkeypatch.setenv("LLM_MAX_ANALYSIS_COMPLETION_TOKENS", "8192")
+        create.side_effect = [timeout_error, response]
+        expected = AnalysisFailure.INFERENCE_BUDGET
+        models = ["test-model", "test-model"]
+    llm = LLMClient()
+
+    async def wait(delay):
+        if delay == 2:
+            assert (await llm.generate([], RequirementAnalysis)).model_dump() == analysis_payload
+
+    monkeypatch.setattr("preflight.llm.asyncio.sleep", wait)
+    with pytest.raises(LLMRequestError) as error:
+        await llm.generate([], RequirementAnalysis)
+    assert error.value.category is expected
+    assert [call.kwargs["model"] for call in create.await_args_list] == models
+
+
 def test_client_rejects_control_characters_in_credentials(openai, monkeypatch):
     monkeypatch.setenv("LITELLM_MASTER_KEY", "first\nsecond")
 
@@ -323,7 +494,13 @@ async def test_complete_requests_auto_tool_selection(openai):
     assert (await LLMClient().complete([], TOOLS)).content == "Finished"
 
     create.assert_awaited_once_with(
-        model="test-model", messages=[], max_completion_tokens=4096, tools=TOOLS, tool_choice="auto"
+        model="test-model",
+        messages=[],
+        max_completion_tokens=4096,
+        timeout=30.0,
+        extra_body=None,
+        tools=TOOLS,
+        tool_choice="auto",
     )
 
 
@@ -400,6 +577,12 @@ async def test_analysis_wire_history_and_round_usage(
 
     def respond(request):
         body = json.loads(request.content)
+        if "response_format" in body:
+            assert body["timeout"] == 55.0
+            assert request.extensions["timeout"]["read"] == 60.0
+        else:
+            assert "timeout" not in body
+            assert request.extensions["timeout"]["read"] == 30.0
         sent.append(body)
         if len(sent) == (1 if fail_investigation else 3):
             return httpx2.Response(503, json={"error": {"message": "private provider error"}})
@@ -560,7 +743,9 @@ async def test_budget_refuses_additional_calls_and_clamps_completion(openai, mon
     with pytest.raises(LLMRequestError) as error:
         await llm.complete([])
     assert error.value.category is AnalysisFailure.INFERENCE_BUDGET
-    create.assert_awaited_once_with(model="test-model", messages=[], max_completion_tokens=limit)
+    create.assert_awaited_once_with(
+        model="test-model", messages=[], max_completion_tokens=limit, timeout=30.0, extra_body=None
+    )
 
 
 @pytest.mark.anyio
@@ -574,6 +759,38 @@ async def test_failed_attempt_can_exhaust_budget_before_fallback(openai, monkeyp
         await LLMClient().complete([])
     assert error.value.category is AnalysisFailure.INFERENCE_BUDGET
     create.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("setting", "limit", "category"),
+    [
+        ("LLM_MAX_ANALYSIS_INPUT_TOKENS", "4000", AnalysisFailure.INFERENCE_BUDGET),
+        ("LLM_MAX_ANALYSIS_COMPLETION_TOKENS", "4096", AnalysisFailure.INFERENCE_BUDGET),
+        ("LLM_MAX_ANALYSIS_COST_USD", "0.005", AnalysisFailure.INFERENCE_BUDGET),
+        ("LLM_MAX_FALLBACK_ATTEMPTS", "0", AnalysisFailure.TIMEOUT),
+    ],
+)
+async def test_finalization_timeout_can_preclude_fallback(
+    openai, monkeypatch, caplog, setting, limit, category
+):
+    caplog.set_level("INFO", logger="preflight.diagnostics")
+    monkeypatch.setenv("LLM_FALLBACK_MODEL", "alternate")
+    monkeypatch.setenv(setting, limit)
+    create = openai.return_value.chat.completions.create
+    create.side_effect = provider_error(504)
+    messages: list[ChatCompletionMessageParam] = [{"role": "user", "content": "x" * 1200}]
+
+    with pytest.raises(LLMRequestError) as error:
+        await LLMClient().generate(messages, RequirementAnalysis)
+
+    assert error.value.category is category
+    create.assert_awaited_once()
+    [usage] = usage_events(caplog)
+    assert (usage["primary_requests"], usage["fallback_requests"]) == (1, 0)
+    assert usage["failure_category"] == "timeout"
+    assert usage["estimated_prompt_tokens"] > 2000
+    assert usage["round_outstanding_prompt_tokens"] == 0
 
 
 @pytest.mark.anyio

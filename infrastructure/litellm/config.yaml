@@ -1,3 +1,5 @@
+# Deployment timeout for investigation. PreFlight sends a per-request override
+# for structured finalization (55 seconds when the application allows 60).
 model_list:
   - model_name: preflight-default
     litellm_params:

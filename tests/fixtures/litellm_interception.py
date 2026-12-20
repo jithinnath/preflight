@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import version
 from threading import Thread
@@ -50,7 +51,11 @@ class OpenRouterStub(BaseHTTPRequestHandler):
         RECEIVED.append(
             (self.path, self.headers.get("Authorization") == f"Bearer {PROVIDER_KEY}", payload)
         )
-        transient_error = payload["messages"][0]["content"] == "Simulate upstream 503."
+        instruction = payload["messages"][0]["content"]
+        if instruction == "Simulate slow upstream.":
+            sleep(28)
+        keepalives = 8 if instruction == "Simulate upstream keepalives." else 0
+        transient_error = instruction == "Simulate upstream 503."
         if transient_error:
             body = {"error": {"message": "synthetic failure", "code": 503}}
         else:
@@ -85,12 +90,19 @@ class OpenRouterStub(BaseHTTPRequestHandler):
         encoded = json.dumps(body).encode()
         self.send_response(503 if transient_error else 200)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(encoded)))
+        self.send_header("Content-Length", str(len(encoded) + keepalives))
         self.end_headers()
-        self.wfile.write(encoded)
+        try:
+            for _ in range(keepalives):
+                self.wfile.write(b" ")
+                self.wfile.flush()
+                sleep(0.2)
+            self.wfile.write(encoded)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
-def gateway_request(alias, messages, **options):
+def gateway_request(alias, messages, *, client_timeout=20, **options):
     request = Request(
         "http://127.0.0.1:4000/v1/chat/completions",
         data=json.dumps(
@@ -98,7 +110,7 @@ def gateway_request(alias, messages, **options):
         ).encode(),
         headers={"Authorization": f"Bearer {MASTER_KEY}", "Content-Type": "application/json"},
     )
-    with urlopen(request, timeout=20) as response:
+    with urlopen(request, timeout=client_timeout) as response:
         return json.load(response)
 
 
@@ -157,6 +169,54 @@ def verify_gateway():
         index += 1
 
 
+def verify_timeouts():
+    messages = [{"role": "user", "content": "Simulate slow upstream."}]
+    first = len(RECEIVED)
+    with ThreadPoolExecutor() as pool:
+        investigation = pool.submit(
+            gateway_request, "preflight-default", messages, client_timeout=35
+        )
+        finalizations = [
+            pool.submit(
+                gateway_request,
+                alias,
+                messages,
+                client_timeout=35,
+                response_format=SCHEMA,
+                timeout=55,
+            )
+            for alias in ALIASES
+        ]
+        try:
+            investigation.result()
+        except HTTPError as exc:
+            assert exc.code in (408, 504), exc.code
+        else:
+            raise AssertionError("The 25-second investigation gateway timeout should fire.")
+        for finalization in finalizations:
+            assert finalization.result()["choices"][0]["finish_reason"] == "stop"
+
+    received = RECEIVED[first:]
+    assert len(received) == 3
+    structured = [payload for _, _, payload in received if "response_format" in payload]
+    assert {payload["model"] for payload in structured} == set(ALIASES.values())
+    for payload in structured:
+        assert "timeout" not in payload
+        assert payload["provider"] == {"require_parameters": True, "data_collection": "deny"}
+
+    # The upstream HTTP read timeout applies between bytes of a nonstreaming response.
+    started = monotonic()
+    response = gateway_request(
+        "preflight-fallback",
+        [{"role": "user", "content": "Simulate upstream keepalives."}],
+        response_format=SCHEMA,
+        timeout=1,
+    )
+    assert response["choices"][0]["finish_reason"] == "stop"
+    assert monotonic() - started > 1
+    print("OpenRouter timeouts verified.")
+
+
 def main():
     with ThreadingHTTPServer(("127.0.0.1", 0), OpenRouterStub) as stub:
         thread = Thread(target=stub.serve_forever, daemon=True)
@@ -168,9 +228,11 @@ def main():
             "LITELLM_MASTER_KEY": MASTER_KEY,
             "LITELLM_LOG": "CRITICAL",
             "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+            "CONFIG_FILE_PATH": "/test-config.yaml",
+            "PYTHON_DOTENV_DISABLED": "1",
         }
         with subprocess.Popen(
-            ["litellm", "--config", "/test-config.yaml", "--host", "127.0.0.1", "--port", "4000"],
+            ["python", "/gateway-serve.py"],
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -181,12 +243,13 @@ def main():
                     try:
                         with urlopen("http://127.0.0.1:4000/health/liveliness", timeout=1):
                             break
-                    except URLError:
+                    except (URLError, TimeoutError):
                         sleep(0.2)
                 else:
                     raise AssertionError("The isolated LiteLLM proxy failed to start.")
                 verify_gateway()
                 print(f"OpenRouter forwarding verified with LiteLLM {version('litellm')}.")
+                verify_timeouts()
             finally:
                 proxy.terminate()
                 stub.shutdown()

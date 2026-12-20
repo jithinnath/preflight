@@ -5,13 +5,14 @@ from pathlib import Path
 import pytest
 
 
-def test_litellm_forwards_openrouter_privacy_options():
+def test_litellm_openrouter_forwarding_and_timeouts():
     image = os.getenv("PREFLIGHT_TEST_LITELLM_IMAGE")
     if not image:
         pytest.skip("Set PREFLIGHT_TEST_LITELLM_IMAGE to a locally available LiteLLM image.")
 
     root = Path(__file__).resolve().parents[1]
     config = root / "infrastructure/litellm/config.yaml"
+    launcher = root / "infrastructure/litellm/serve.py"
     fixture = root / "tests/fixtures/litellm_interception.py"
     completed = subprocess.run(
         [
@@ -22,6 +23,8 @@ def test_litellm_forwards_openrouter_privacy_options():
             "--network=none",
             "--mount",
             f"type=bind,src={config},dst=/test-config.yaml,readonly",
+            "--mount",
+            f"type=bind,src={launcher},dst=/gateway-serve.py,readonly",
             "--mount",
             f"type=bind,src={fixture},dst=/litellm_interception.py,readonly",
             "--entrypoint",
@@ -36,3 +39,4 @@ def test_litellm_forwards_openrouter_privacy_options():
     )
     assert completed.returncode == 0, completed.stderr
     assert "OpenRouter forwarding verified" in completed.stdout
+    assert "OpenRouter timeouts verified" in completed.stdout

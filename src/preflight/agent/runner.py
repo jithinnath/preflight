@@ -33,8 +33,12 @@ class InvestigationWindow:
     finalization_seconds: float
 
     @property
+    def deadline(self) -> float:
+        return self.started + self.seconds
+
+    @property
     def cutoff(self) -> float:
-        return self.started + self.seconds - self.finalization_seconds
+        return self.deadline - self.finalization_seconds
 
 
 class AgentRunner:
