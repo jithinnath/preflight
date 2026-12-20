@@ -5,13 +5,33 @@ from a2a.helpers.proto_helpers import new_data_part, new_text_part
 from a2a.types import Part
 
 from preflight.agent.models import AgentStatus, RepositoryEvidenceStatus
-from preflight.models import AnalysisResult, ClarificationQuestion
+from preflight.models import AnalysisFailure, AnalysisResult, ClarificationQuestion
 from preflight.workflow.models import Workflow
 
 JSON_OUTPUT_MODE = "application/json"
 MARKDOWN_OUTPUT_MODE = "text/markdown"
 ANALYSIS_ARTIFACT_NAME = "requirement-analysis"
 ANALYSIS_FAILED_TEXT = "Requirement analysis failed."
+_FAILURE_GUIDANCE = {
+    AnalysisFailure.UNAVAILABLE: (
+        "The model is temporarily unavailable. Try a new assignment later."
+    ),
+    AnalysisFailure.RATE_LIMIT: "The model is rate limited. Wait before trying a new assignment.",
+    AnalysisFailure.QUOTA: "Ask the PreFlight operator to check the model quota or gateway budget.",
+    AnalysisFailure.TIMEOUT: "The model did not respond in time. Try a new assignment later.",
+    AnalysisFailure.AUTHENTICATION: "Ask the PreFlight operator to check the model credentials.",
+    AnalysisFailure.INVALID_REQUEST: "Ask the PreFlight operator to check the model configuration.",
+    AnalysisFailure.ANALYSIS_TIMEOUT: (
+        "Analysis reached its time limit. Try a new assignment with a narrower scope."
+    ),
+    AnalysisFailure.INFERENCE_BUDGET: (
+        "Analysis reached its inference budget before completion. "
+        "Try a new assignment with a narrower scope."
+    ),
+    AnalysisFailure.ANALYSIS_BUSY: (
+        "PreFlight is at capacity. Wait before trying a new assignment."
+    ),
+}
 
 
 class OutputProfile(StrEnum):
@@ -27,6 +47,12 @@ class OutputProfile(StrEnum):
         if self.publishes_json_artifact:
             return [JSON_OUTPUT_MODE, MARKDOWN_OUTPUT_MODE]
         return [MARKDOWN_OUTPUT_MODE]
+
+
+def analysis_failure_part(workflow: Workflow) -> Part:
+    category = workflow.failure_category
+    guidance = _FAILURE_GUIDANCE[category] if category is not None else None
+    return Part(text=f"{ANALYSIS_FAILED_TEXT} {guidance}" if guidance else ANALYSIS_FAILED_TEXT)
 
 
 def clarification_part(workflow: Workflow, *, retry: bool = False) -> Part:
@@ -67,6 +93,7 @@ _BACKTICKS = re.compile(r"`+")
 
 _INVESTIGATION_LIMITS = {
     AgentStatus.INCOMPLETE: "The repository investigation was incomplete.",
+    AgentStatus.BUDGET_EXHAUSTED: "The repository investigation reached its budget.",
     AgentStatus.MAX_ITERATIONS: "The repository investigation reached its iteration limit.",
 }
 _EVIDENCE_LIMITS = {

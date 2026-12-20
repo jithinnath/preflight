@@ -14,4 +14,7 @@ wheels/
 !.env.example
 .ipynb_checkpoints/
 /notebooks/06_github_mcp.ipynb
+/notebooks/08_credential_encryption.ipynb
 .coverage
+
+node_modules/

@@ -1,12 +1,14 @@
 import asyncio
 import logging
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from time import monotonic
 
 from openai.types.chat import (
     ChatCompletionAssistantMessageParam,
     ChatCompletionMessageParam,
     ChatCompletionMessageToolCallUnionParam,
+    ChatCompletionToolMessageParam,
 )
 
 from preflight.agent.models import (
@@ -16,10 +18,23 @@ from preflight.agent.models import (
     ToolExecutionEvent,
 )
 from preflight.diagnostics import elapsed_ms, event, task_trace
-from preflight.llm import LLMClient, LLMError
+from preflight.llm import LLMClient, LLMError, LLMRequestError
+from preflight.models import AnalysisFailure
 from preflight.tools.executor import ToolExecutor
 from preflight.tools.models import ToolPurpose, ToolResult
 from preflight.tools.registry import ToolRegistry
+from preflight.usage import Reservation
+
+
+@dataclass(frozen=True)
+class InvestigationWindow:
+    started: float
+    seconds: int
+    finalization_seconds: float
+
+    @property
+    def cutoff(self) -> float:
+        return self.started + self.seconds - self.finalization_seconds
 
 
 class AgentRunner:
@@ -32,6 +47,7 @@ class AgentRunner:
         *,
         repository_evidence_required: bool = True,
         trace: Callable[[ToolExecutionEvent], None] | None = None,
+        window: InvestigationWindow | None = None,
     ) -> None:
         if type(max_iterations) is not int or max_iterations < 1:
             raise ValueError("max_iterations must be a positive integer")
@@ -44,6 +60,7 @@ class AgentRunner:
         self.max_iterations = max_iterations
         self.repository_evidence_required = repository_evidence_required
         self.trace = trace
+        self.window = window
 
     async def _execute(self, name: str, arguments: str, iteration: int) -> ToolResult:
         tool = self.registry.get(name)
@@ -66,87 +83,143 @@ class AgentRunner:
                 )
             )
 
-    async def run(self, messages: Sequence[ChatCompletionMessageParam]) -> AgentResult:
+    async def run(
+        self,
+        messages: Sequence[ChatCompletionMessageParam],
+        *,
+        reserve_finalization: Callable[[AgentResult], Reservation] | None = None,
+    ) -> AgentResult:
         diagnostics = task_trace.get() is not None
         if diagnostics:
             event("runner.enter", level=logging.DEBUG, max_iterations=self.max_iterations)
-        transcript = list(messages)
         tools = self.registry.get_definitions()
-        evidence_status = (
-            RepositoryEvidenceStatus.UNAVAILABLE
-            if self.repository_evidence_required
-            else RepositoryEvidenceStatus.NOT_REQUIRED
+        checkpoint = AgentResult(
+            status=AgentStatus.BUDGET_EXHAUSTED,
+            messages=list(messages),
+            iterations=0,
+            repository_evidence_status=(
+                RepositoryEvidenceStatus.UNAVAILABLE
+                if self.repository_evidence_required
+                else RepositoryEvidenceStatus.NOT_REQUIRED
+            ),
         )
+        # Keep the latest transcript that can fund a structured request. A new
+        # model turn or tool result can grow beyond the reservation for that transcript.
+        reservation = reserve_finalization(checkpoint) if reserve_finalization else None
+        window = self.window
+        timeout = asyncio.timeout_at(window.cutoff if window else None)
+        loop = asyncio.get_running_loop()
+        completed_turns = 0
+        try:
+            async with timeout:
+                for iteration in range(1, self.max_iterations + 1):
+                    if window and loop.time() >= window.cutoff:
+                        break
+                    started = monotonic()
+                    if diagnostics:
+                        event("runner.iteration_started", level=logging.DEBUG, iteration=iteration)
+                    message = await self.llm.complete(
+                        messages=checkpoint.messages.copy(),
+                        tools=tools,
+                        finalization_reserve=reservation,
+                    )
+                    completed_turns = iteration
+                    if diagnostics:
+                        event(
+                            "runner.model_returned",
+                            level=logging.DEBUG,
+                            iteration=iteration,
+                            tool_calls=len(message.tool_calls or ()),
+                            duration_ms=elapsed_ms(started),
+                        )
+                    assistant: ChatCompletionAssistantMessageParam = {"role": "assistant"}
+                    if message.content is not None:
+                        assistant["content"] = message.content
+                    if not message.tool_calls:
+                        if message.tool_calls is not None:
+                            assistant["tool_calls"] = []
+                        conclusion = replace(
+                            checkpoint,
+                            messages=[*checkpoint.messages, assistant],
+                            iterations=iteration,
+                            final_response=message.content,
+                        )
+                        if reserve_finalization:
+                            reserve_finalization(conclusion)
+                        status = (
+                            AgentStatus.INCOMPLETE
+                            if conclusion.repository_evidence_status
+                            is RepositoryEvidenceStatus.UNAVAILABLE
+                            else AgentStatus.COMPLETED
+                        )
+                        return replace(conclusion, status=status)
 
-        for iteration in range(1, self.max_iterations + 1):
-            started = monotonic()
-            if diagnostics:
-                event("runner.iteration_started", level=logging.DEBUG, iteration=iteration)
-            message = await self.llm.complete(messages=transcript.copy(), tools=tools)
-            if diagnostics:
-                event(
-                    "runner.model_returned",
-                    level=logging.DEBUG,
-                    iteration=iteration,
-                    tool_calls=len(message.tool_calls or ()),
-                    duration_ms=elapsed_ms(started),
-                )
-            assistant: ChatCompletionAssistantMessageParam = {"role": "assistant"}
-            if message.content is not None:
-                assistant["content"] = message.content
-            transcript.append(assistant)
-
-            if not message.tool_calls:
-                if message.tool_calls is not None:
-                    assistant["tool_calls"] = []
-                return AgentResult(
-                    status=(
-                        AgentStatus.COMPLETED
-                        if evidence_status is not RepositoryEvidenceStatus.UNAVAILABLE
-                        else AgentStatus.INCOMPLETE
-                    ),
-                    messages=transcript,
-                    iterations=iteration,
-                    repository_evidence_status=evidence_status,
-                    final_response=message.content,
-                )
-
-            calls: list[ChatCompletionMessageToolCallUnionParam] = []
-            assistant["tool_calls"] = calls
-            for call in message.tool_calls:
-                if call.type != "function":
-                    raise LLMError("The model returned invalid tool calls.")
-                calls.append(
-                    {
-                        "type": "function",
-                        "id": call.id,
-                        "function": {
-                            "name": call.function.name,
-                            "arguments": call.function.arguments,
-                        },
-                    }
-                )
-                name = call.function.name
-                result = await self._execute(name, call.function.arguments, iteration)
-                tool = self.registry.get(name)
-                if (
-                    evidence_status is RepositoryEvidenceStatus.UNAVAILABLE
-                    and result.success
-                    and tool is not None
-                    and tool.purpose is ToolPurpose.REPOSITORY_EVIDENCE
-                ):
-                    evidence_status = RepositoryEvidenceStatus.AVAILABLE
-                transcript.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call.id,
-                        "content": result.model_dump_json(),
-                    }
-                )
-
-        return AgentResult(
-            status=AgentStatus.MAX_ITERATIONS,
-            messages=transcript,
-            iterations=self.max_iterations,
-            repository_evidence_status=evidence_status,
-        )
+                    previous = checkpoint.messages
+                    calls: list[ChatCompletionMessageToolCallUnionParam] = []
+                    replies: list[ChatCompletionToolMessageParam] = []
+                    for call in message.tool_calls:
+                        if window and loop.time() >= window.cutoff:
+                            break
+                        if call.type != "function":
+                            raise LLMError("The model returned invalid tool calls.")
+                        name = call.function.name
+                        result = await self._execute(name, call.function.arguments, iteration)
+                        calls.append(
+                            {
+                                "type": "function",
+                                "id": call.id,
+                                "function": {"name": name, "arguments": call.function.arguments},
+                            }
+                        )
+                        replies.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": result.model_dump_json(),
+                            }
+                        )
+                        evidence_status = checkpoint.repository_evidence_status
+                        tool = self.registry.get(name)
+                        if (
+                            evidence_status is RepositoryEvidenceStatus.UNAVAILABLE
+                            and result.success
+                            and tool is not None
+                            and tool.purpose is ToolPurpose.REPOSITORY_EVIDENCE
+                        ):
+                            evidence_status = RepositoryEvidenceStatus.AVAILABLE
+                        candidate = AgentResult(
+                            status=AgentStatus.BUDGET_EXHAUSTED,
+                            messages=[
+                                *previous,
+                                {**assistant, "tool_calls": calls.copy()},
+                                *replies,
+                            ],
+                            iterations=iteration,
+                            repository_evidence_status=evidence_status,
+                        )
+                        if reserve_finalization:
+                            reservation = reserve_finalization(candidate)
+                        checkpoint = candidate
+                    if window and loop.time() >= window.cutoff:
+                        break
+                else:
+                    return replace(checkpoint, status=AgentStatus.MAX_ITERATIONS)
+        except LLMRequestError as exc:
+            if reserve_finalization is None or exc.category is not AnalysisFailure.INFERENCE_BUDGET:
+                raise
+            return replace(checkpoint, iterations=completed_turns)
+        except TimeoutError:
+            if not timeout.expired():
+                raise
+        if window is not None:
+            event(
+                "llm.budget_exhausted",
+                level=logging.WARNING,
+                dimension="time_seconds",
+                phase="investigation",
+                operation="finalization_window",
+                consumed=round(loop.time() - window.started, 3),
+                requested_reservation=window.finalization_seconds,
+                limit=window.seconds,
+            )
+        return replace(checkpoint, iterations=completed_turns)

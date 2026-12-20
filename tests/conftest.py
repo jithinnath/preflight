@@ -1,6 +1,7 @@
 import asyncio
 import os
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from alembic import command
@@ -11,6 +12,8 @@ from sqlalchemy import func, inspect, select
 
 from preflight.persistence import create_database_engine
 from preflight.persistence.database import parse_database_url
+from preflight.repository_config.models import RepositoryBinding, RepositoryProvider
+from preflight.workflow.models import ManagedRepositoryContext
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,6 +27,30 @@ async def assert_workflow_schema(url):
             )
             assert set(tables) == {"workflows", "alembic_version"}
             assert not sequences
+    finally:
+        await engine.dispose()
+
+
+async def assert_reply_reservation_schema(url):
+    engine = create_database_engine(url)
+    try:
+        async with engine.connect() as connection:
+            tables, reply_columns, binding_columns = await connection.run_sync(
+                lambda conn: (
+                    set(inspect(conn).get_table_names()),
+                    {column["name"] for column in inspect(conn).get_columns("a2a_task_replies")},
+                    {column["name"] for column in inspect(conn).get_columns("a2a_task_workflows")},
+                )
+            )
+            assert tables == {
+                "alembic_version",
+                "workflows",
+                "a2a_tasks",
+                "a2a_task_workflows",
+                "a2a_task_replies",
+            }
+            assert reply_columns == {"owner_id", "task_id", "reply_id", "prompt_id"}
+            assert "prompt_retry" in binding_columns
     finally:
         await engine.dispose()
 
@@ -42,6 +69,24 @@ async def assert_phase_two_schema(url):
             assert "prompt_retry" not in binding_columns
     finally:
         await engine.dispose()
+
+
+@pytest.fixture
+def managed_context_for():
+    def for_owner(owner_id: str) -> ManagedRepositoryContext:
+        return ManagedRepositoryContext(
+            jira_issue_id="10001",
+            repository=RepositoryBinding(
+                owner_id=owner_id,
+                jira_project_id="10000",
+                connection_id=uuid4(),
+                provider=RepositoryProvider.GITHUB,
+                repository_owner="octocat",
+                repository_name="example",
+            ),
+        )
+
+    return for_owner
 
 
 @pytest.fixture
@@ -110,6 +155,8 @@ def postgres_url():
 
     migrate(command.upgrade, "head")
     try:
+        migrate(command.downgrade, "0003_reply_reservations")
+        asyncio.run(assert_reply_reservation_schema(url))
         migrate(command.downgrade, "0002_a2a_tasks")
         asyncio.run(assert_phase_two_schema(url))
         migrate(command.downgrade, "0001_workflows")

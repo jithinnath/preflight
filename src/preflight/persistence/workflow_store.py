@@ -6,17 +6,18 @@ from uuid import UUID
 
 from a2a.types import Task, TaskState
 from asyncpg.exceptions import InterfaceError, PostgresError  # pyright: ignore[reportMissingTypeStubs]
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from pydantic_core import PydanticSerializationError
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from preflight.models import AnalysisResult
+from preflight.models import AnalysisFailure, AnalysisResult
 from preflight.persistence.schema import TaskReplyRow, TaskRow, TaskWorkflowRow, WorkflowRow
 from preflight.workflow.models import (
     ClarificationRound,
+    ManagedRepositoryContext,
     ResumeAnalysis,
     SubmitAnswers,
     Workflow,
@@ -49,6 +50,12 @@ class _WorkflowContent(BaseModel):
     rounds: tuple[ClarificationRound, ...]
     final_result: AnalysisResult | None
     round_limit_reached: bool
+    managed_context: ManagedRepositoryContext | None = Field(
+        default=None, exclude_if=lambda context: context is None
+    )
+    failure_category: AnalysisFailure | None = Field(
+        default=None, exclude_if=lambda category: category is None
+    )
 
 
 class PostgresWorkflowStore:
@@ -64,8 +71,11 @@ class PostgresWorkflowStore:
         *,
         policy: ClarificationPolicy,
         task: TaskIdentity | None = None,
+        managed_context: ManagedRepositoryContext | None = None,
     ) -> Workflow:
-        workflow = Workflow.create(owner_id, description, policy=policy)
+        workflow = Workflow.create(
+            owner_id, description, policy=policy, managed_context=managed_context
+        )
         async with self._transaction() as session:
             if task is not None:
                 existing = await session.scalar(
@@ -264,22 +274,30 @@ def _content(workflow: Workflow) -> _WorkflowContent:
         rounds=workflow.rounds,
         final_result=workflow.final_result,
         round_limit_reached=workflow.round_limit_reached,
+        managed_context=workflow.managed_context,
+        failure_category=workflow.failure_category,
     )
 
 
 def workflow_from_row(row: WorkflowRow) -> Workflow:
-    content = _WorkflowContent.model_validate(row.content)
-    return Workflow(
-        id=row.workflow_id,
-        owner_id=row.owner_id,
-        state=WorkflowState(row.state),
-        version=row.version,
-        original_requirement=content.original_requirement,
-        policy=content.policy,
-        rounds=content.rounds,
-        final_result=content.final_result,
-        round_limit_reached=content.round_limit_reached,
-    )
+    try:
+        content = _WorkflowContent.model_validate(row.content)
+        return Workflow(
+            id=row.workflow_id,
+            owner_id=row.owner_id,
+            state=WorkflowState(row.state),
+            version=row.version,
+            original_requirement=content.original_requirement,
+            policy=content.policy,
+            rounds=content.rounds,
+            final_result=content.final_result,
+            round_limit_reached=content.round_limit_reached,
+            managed_context=content.managed_context,
+            failure_category=content.failure_category,
+        )
+    except ValueError:
+        # Store reads and startup recovery share this boundary.
+        raise WorkflowPersistenceError("Invalid persisted workflow snapshot.") from None
 
 
 async def apply_workflow_event(

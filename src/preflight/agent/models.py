@@ -8,6 +8,7 @@ class AgentStatus(str, Enum):  # noqa: UP042 - Preserve the existing enum string
     COMPLETED = "completed"
     INCOMPLETE = "incomplete"
     MAX_ITERATIONS = "max_iterations"
+    BUDGET_EXHAUSTED = "budget_exhausted"
 
 
 class RepositoryEvidenceStatus(StrEnum):

@@ -9,6 +9,7 @@ from sqlalchemy import event, inspect, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
+from preflight.a2a.presentation import OutputProfile
 from preflight.agent.models import AgentStatus, RepositoryEvidenceStatus
 from preflight.models import AnalysisResult, RequirementAnalysis
 from preflight.persistence import (
@@ -17,6 +18,7 @@ from preflight.persistence import (
     create_database_engine,
     create_session_factory,
 )
+from preflight.persistence.recovery import reconcile
 from preflight.persistence.schema import WorkflowRow
 from preflight.workflow import WorkflowOrchestrator
 from preflight.workflow.models import (
@@ -28,6 +30,7 @@ from preflight.workflow.models import (
     SubmitAnswers,
     WorkflowState,
 )
+from preflight.workflow.orchestrator import ManagedAnalyzer
 from preflight.workflow.policy import ClarificationPolicy
 from preflight.workflow.store import WorkflowNotFound, WorkflowVersionConflict
 
@@ -78,13 +81,17 @@ async def test_alembic_migrates_clean_database(engine):
         heads = await connection.run_sync(
             lambda conn: MigrationContext.configure(conn).get_current_heads()
         )
-        assert heads == ("0003_reply_reservations",)
+        assert heads == ("0006_onboarding_revision",)
         assert await connection.run_sync(
             lambda conn: inspect(conn).get_pk_constraint("workflows")["constrained_columns"]
         ) == ["owner_id", "workflow_id"]
 
 
-async def test_round_trip_after_recreating_store_and_engine(postgres_url, blocked, caplog):
+@pytest.mark.parametrize("managed", [False, True])
+async def test_round_trip_after_recreating_store_and_engine(
+    postgres_url, blocked, caplog, managed, managed_context_for
+):
+    context = managed_context_for(OWNER) if managed else None
     caplog.set_level(logging.DEBUG, logger="sqlalchemy.engine")
     first_engine = create_database_engine(postgres_url)
     try:
@@ -99,11 +106,25 @@ async def test_round_trip_after_recreating_store_and_engine(postgres_url, blocke
             assert requirement.description == DESCRIPTION
             return next(results)
 
-        orchestrator = WorkflowOrchestrator(analyze=analyze, store=first, policy=POLICY)
-        paused = await orchestrator.start(OWNER, DESCRIPTION)
-        completed = await orchestrator.resume(
-            OWNER, paused.id, expected_version=paused.version, submission=SUBMISSION
+        operator = AsyncMock(side_effect=AssertionError("Managed run reached operator analysis"))
+        orchestrator = WorkflowOrchestrator(
+            analyze=operator if managed else analyze, store=first, policy=POLICY
         )
+        invocation = ManagedAnalyzer(context.repository, analyze) if context is not None else None
+        initial = await orchestrator.start(
+            OWNER, DESCRIPTION, managed_context=context, managed_analyzer=invocation
+        )
+        assert initial.managed_context == context
+        assert initial.state is WorkflowState.AWAITING_ANSWERS
+        completed = await orchestrator.resume(
+            OWNER,
+            initial.id,
+            expected_version=initial.version,
+            submission=SUBMISSION,
+            managed_analyzer=invocation,
+        )
+        assert completed.managed_context == context
+        operator.assert_not_awaited()
     finally:
         await first_engine.dispose()
 
@@ -112,6 +133,9 @@ async def test_round_trip_after_recreating_store_and_engine(postgres_url, blocke
         recreated = PostgresWorkflowStore(create_session_factory(second_engine))
         saved = await recreated.get(OWNER, completed.id)
         assert saved == completed
+        assert saved.managed_context == context
+        with pytest.raises(WorkflowNotFound):
+            await recreated.get("other", saved.id)
         assert saved.original_requirement == DESCRIPTION
         assert saved.policy == POLICY
         assert (saved.state, saved.version) == (WorkflowState.COMPLETED, 4)
@@ -127,17 +151,73 @@ async def test_round_trip_after_recreating_store_and_engine(postgres_url, blocke
             assert row is not None
             assert row.created_at < row.updated_at
             assert row.created_at.tzinfo and row.updated_at.tzinfo
-            assert set(row.content) == {
+            keys = {
                 "original_requirement",
                 "policy",
                 "rounds",
                 "final_result",
                 "round_limit_reached",
             }
+            if context is not None:
+                keys.add("managed_context")
+                assert row.content["managed_context"] == {
+                    "jira_issue_id": "10001",
+                    "repository": {
+                        "owner_id": OWNER,
+                        "jira_project_id": "10000",
+                        "connection_id": str(context.repository.connection_id),
+                        "provider": "github",
+                        "repository_owner": "octocat",
+                        "repository_name": "example",
+                    },
+                }
+            assert set(row.content) == keys
     finally:
         await second_engine.dispose()
     for private in (DESCRIPTION, SUBMISSION.answers[0].text, blocked.analysis.summary):
         assert private not in caplog.text
+
+
+async def test_corrupt_managed_context_is_rejected_on_read_and_recovery(
+    engine, store, managed_context_for
+):
+    sessions = create_session_factory(engine)
+    context = managed_context_for(OWNER)
+    with pytest.raises(ValueError, match="must match"):
+        await store.create("other", DESCRIPTION, policy=POLICY, managed_context=context)
+    workflow = await store.create(OWNER, DESCRIPTION, policy=POLICY, managed_context=context)
+    async with sessions() as session:
+        row = await session.get(WorkflowRow, (OWNER, workflow.id))
+        assert row is not None
+        original = row.content
+    data = context.model_dump(mode="json")
+    for invalid in (
+        "sensitive-value",
+        data | {"jira_issue_id": "sensitive-value"},
+        data | {"repository": data["repository"] | {"credential_id": "sensitive-value"}},
+        data | {"repository": data["repository"] | {"owner_id": "sensitive-value"}},
+    ):
+        async with sessions.begin() as session:
+            row = await session.get(WorkflowRow, (OWNER, workflow.id))
+            assert row is not None
+            row.content = original | {"managed_context": invalid}
+        for operation in (
+            store.get(OWNER, workflow.id),
+            reconcile(sessions, OutputProfile.STANDARD),
+        ):
+            with pytest.raises(WorkflowPersistenceError, match="Invalid persisted workflow") as exc:
+                await operation
+            assert "sensitive-value" not in str(exc.value)
+            assert exc.value.__suppress_context__
+    async with sessions.begin() as session:
+        row = await session.get(WorkflowRow, (OWNER, workflow.id))
+        assert row is not None
+        assert row.version == workflow.version
+        row.content = original
+    await reconcile(sessions, OutputProfile.STANDARD)
+    saved = await store.get(OWNER, workflow.id)
+    assert saved.state is WorkflowState.FAILED
+    assert saved.managed_context == context
 
 
 async def test_owner_isolation_and_domain_errors(store, blocked):

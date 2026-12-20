@@ -2,25 +2,38 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack
 from time import monotonic
 
 from a2a.server.agent_execution import AgentExecutor, RequestContext
+from a2a.server.cluster.task_store import StoredTask, VersionedTaskStore
 from a2a.server.context import ServerCallContext
 from a2a.server.events import EventQueue
 from a2a.server.owner_resolver import OwnerResolver
-from a2a.server.tasks import TaskUpdater
+from a2a.server.tasks import TaskStore, TaskUpdater
 from a2a.types import Part, Role, SendMessageRequest, Task, TaskState, TaskStatus
-from a2a.utils.errors import InternalError, TaskNotFoundError, UnsupportedOperationError
-from google.protobuf.struct_pb2 import Value
+from a2a.utils.errors import (
+    InternalError,
+    InvalidParamsError,
+    TaskNotFoundError,
+    UnsupportedOperationError,
+)
 
 from preflight.a2a.card import INPUT_MODE
 from preflight.a2a.clarification import parse_answers
 from preflight.a2a.diagnostics import log_message_structure
+from preflight.a2a.jira_input import jira_work_item
+from preflight.a2a.managed_assignment import (
+    ManagedAssignmentPreparer,
+    ManagedRequestContext,
+    ManagedRunContext,
+    require_managed_task_access,
+)
 from preflight.a2a.presentation import (
     ANALYSIS_ARTIFACT_NAME,
-    ANALYSIS_FAILED_TEXT,
     OutputProfile,
     analysis_artifact,
+    analysis_failure_part,
     clarification_part,
     completion_part,
 )
@@ -30,28 +43,19 @@ from preflight.persistence.workflow_store import (
     ReplyReservation,
     WorkflowPersistenceError,
 )
-from preflight.workflow.models import InvalidWorkflowTransition, Workflow, WorkflowState
-from preflight.workflow.orchestrator import WorkflowOrchestrator
-from preflight.workflow.store import TaskIdentity, WorkflowVersionConflict
+from preflight.repository_config.resolver import ResolvedRepository
+from preflight.workflow.models import (
+    InvalidWorkflowTransition,
+    ManagedRepositoryContext,
+    Workflow,
+    WorkflowState,
+)
+from preflight.workflow.orchestrator import InvalidAnalyzer, ManagedAnalyzer, WorkflowOrchestrator
+from preflight.workflow.store import TaskIdentity, WorkflowNotFound, WorkflowVersionConflict
 
-
-def _jira_work_item(data: Value) -> dict[str, str]:
-    # Jira sends plain strings at these paths. Other protobuf kinds expose empty
-    # values through these accessors, so malformed and unknown fields stay out.
-    invocation = data.struct_value.fields
-    issue = invocation.get("issue", Value()).struct_value.fields
-    fields = issue.get("fields", Value()).struct_value.fields
-    work_item = {
-        "id": issue.get("id", Value()).string_value,
-        "key": fields.get("key", Value()).string_value,
-        "summary": fields.get("summary", Value()).string_value,
-        "description": fields.get("description", Value()).string_value,
-    }
-    context = {key: value for key, value in work_item.items() if value.strip()}
-    invocation_type = invocation.get("invocationType", Value()).string_value
-    if context and invocation_type.strip():
-        context["invocationType"] = invocation_type
-    return context
+type ManagedAnalyzerFactory = Callable[
+    [ResolvedRepository], AbstractContextManager[ManagedAnalyzer]
+]
 
 
 def _user_input(context: RequestContext, *, include_work_items: bool) -> str:
@@ -69,7 +73,7 @@ def _user_input(context: RequestContext, *, include_work_items: bool) -> str:
         if variant == "text" and part.media_type in ("", INPUT_MODE):
             continue
         if variant == "data" and part.media_type in ("", "application/json"):
-            if include_work_items and (work_item := _jira_work_item(part.data)):
+            if include_work_items and (work_item := jira_work_item(part.data)):
                 work_items.append(work_item)
             continue
         event(
@@ -102,7 +106,7 @@ def _task_updater(context: RequestContext, event_queue: EventQueue) -> TaskUpdat
     return TaskUpdater(event_queue, task_id, context_id)
 
 
-class ContinuationContext(RequestContext):
+class ContinuationContext(ManagedRequestContext):
     def __init__(
         self,
         call_context: ServerCallContext,
@@ -110,14 +114,10 @@ class ContinuationContext(RequestContext):
         task: Task,
         version: int,
         reservation: ReplyReservation | None = None,
+        *,
+        managed_run: ManagedRunContext | None = None,
     ) -> None:
-        super().__init__(
-            call_context=call_context,
-            request=params,
-            task_id=task.id,
-            context_id=task.context_id,
-            task=task,
-        )
+        super().__init__(call_context, params, task.context_id, managed_run, task=task)
         self.workflow_version = version
         self.reservation = reservation
 
@@ -130,51 +130,101 @@ class PreFlightAgentExecutor(AgentExecutor):
         owner_resolver: OwnerResolver,
         output_profile: OutputProfile = OutputProfile.STANDARD,
         creation_receipt: Callable[[ServerCallContext], asyncio.Event] | None = None,
+        managed_analyzer_factory: ManagedAnalyzerFactory | None = None,
+        managed_assignment: ManagedAssignmentPreparer | None = None,
     ) -> None:
         self._orchestrator = orchestrator
         self._owner_resolver = owner_resolver
         self._output_profile = output_profile
         self._store = orchestrator.store
         self._creation_receipt = creation_receipt
+        self._managed_analyzer_factory = managed_analyzer_factory
+        self._managed_assignment = managed_assignment
 
     async def continuation_context(
-        self, context: ServerCallContext, params: SendMessageRequest, task: Task
+        self,
+        context: ServerCallContext,
+        params: SendMessageRequest,
+        *,
+        task_id: str,
+        context_id: str | None,
+        task: Task | None,
+        task_store: TaskStore | VersionedTaskStore,
+        managed_preparer: ManagedAssignmentPreparer | None = None,
     ) -> ContinuationContext:
-        owner = self._owner_resolver(context)
-        binding = await self._store.find_task(owner, task.id)
-        if binding is None or binding.context_id != task.context_id:
-            raise TaskNotFoundError()
-        if (
-            task.status.state != TaskState.TASK_STATE_INPUT_REQUIRED
-            or not binding.prompt_id
-            or task.status.message.message_id != binding.prompt_id
-        ):
-            raise UnsupportedOperationError(message="The task is not waiting for a reply.")
-        workflow = await self._orchestrator.get(owner, binding.workflow_id)
-        if (
-            workflow.state is not WorkflowState.AWAITING_ANSWERS
-            or workflow.version != binding.prompt_version
-        ):
-            raise UnsupportedOperationError(message="The task is not waiting for a reply.")
-        message_id = params.message.message_id
-        if any(message.message_id == message_id for message in task.history):
-            raise UnsupportedOperationError(message="This message ID has already been used.")
-        reservation = None
-        if isinstance(self._store, PostgresWorkflowStore):
-            if message_id == binding.prompt_id:
-                raise UnsupportedOperationError(message="This message ID has already been used.")
-            reservation = ReplyReservation(task.id, binding, message_id)
-            try:
-                accepted = await self._store.reserve_reply(owner, reservation)
-            except WorkflowVersionConflict:
-                raise UnsupportedOperationError(
-                    message="The task is not waiting for a reply."
-                ) from None
+        managed_run = None
+        workflow = None
+        if managed_preparer is not None:
+            binding, workflow, managed_run = await managed_preparer.prepare_continuation(
+                context, task_id, self._store
+            )
+            owner = workflow.owner_id
+            # Load the current task through its owner-scoped store only after authorization.
+            task = None
         else:
-            accepted = await self._store.record_reply(owner, task.id, message_id)
-        if not accepted:
-            raise UnsupportedOperationError(message="This message ID has already been used.")
-        return ContinuationContext(context, params, task, workflow.version, reservation)
+            owner = self._owner_resolver(context)
+            binding = None
+        try:
+            if task is None:
+                stored = await task_store.get(task_id, context)
+                task = stored.task if isinstance(stored, StoredTask) else stored
+            if task is None or task.id != task_id:
+                raise TaskNotFoundError()
+            if managed_run is not None:
+                if (
+                    (params.message.task_id and params.message.task_id != task_id)
+                    or (context_id is not None and context_id != task.context_id)
+                    or (params.message.context_id and params.message.context_id != task.context_id)
+                ):
+                    raise InvalidParamsError(message="The reply identifiers do not match the task.")
+            elif context_id != task.context_id:
+                raise InvalidParamsError(message="The context ID does not match the task.")
+            if binding is None:
+                binding = await self._store.find_task(owner, task.id)
+            if binding is None or binding.context_id != task.context_id:
+                raise TaskNotFoundError()
+            if (
+                task.status.state != TaskState.TASK_STATE_INPUT_REQUIRED
+                or not binding.prompt_id
+                or task.status.message.message_id != binding.prompt_id
+            ):
+                raise UnsupportedOperationError(message="The task is not waiting for a reply.")
+            if workflow is None:
+                workflow = await self._orchestrator.get(owner, binding.workflow_id)
+                if workflow.managed_context is not None:
+                    raise UnsupportedOperationError(
+                        message="Managed workflow authorization is required."
+                    )
+            if (
+                workflow.state is not WorkflowState.AWAITING_ANSWERS
+                or workflow.version != binding.prompt_version
+            ):
+                raise UnsupportedOperationError(message="The task is not waiting for a reply.")
+            message_id = params.message.message_id
+            if any(message.message_id == message_id for message in task.history):
+                raise UnsupportedOperationError(message="This message ID has already been used.")
+            reservation = None
+            if isinstance(self._store, PostgresWorkflowStore):
+                if message_id == binding.prompt_id:
+                    raise UnsupportedOperationError(
+                        message="This message ID has already been used."
+                    )
+                reservation = ReplyReservation(task.id, binding, message_id)
+                try:
+                    accepted = await self._store.reserve_reply(owner, reservation)
+                except WorkflowVersionConflict:
+                    raise UnsupportedOperationError(
+                        message="The task is not waiting for a reply."
+                    ) from None
+            else:
+                accepted = await self._store.record_reply(owner, task.id, message_id)
+            if not accepted:
+                raise UnsupportedOperationError(message="This message ID has already been used.")
+            return ContinuationContext(
+                context, params, task, workflow.version, reservation, managed_run=managed_run
+            )
+        finally:
+            managed_run = None
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         scope = task_trace.set(identifier(context.task_id))
@@ -199,10 +249,79 @@ class PreFlightAgentExecutor(AgentExecutor):
             task_trace.reset(scope)
 
     async def _execute(self, context: RequestContext, event_queue: EventQueue) -> str:
-        updater = _task_updater(context, event_queue)
-        owner = self._owner_resolver(context.call_context)
-        if isinstance(context, ContinuationContext):
-            return await self._continue(context, updater, owner)
+        with ExitStack() as resources:
+            managed_run = (
+                context.take_managed_run() if isinstance(context, ManagedRequestContext) else None
+            )
+            try:
+                updater = _task_updater(context, event_queue)
+                owner = self._owner_resolver(context.call_context)
+                managed_context = None
+                analyzer = None
+                if self._managed_assignment is not None:
+                    if managed_run is None:
+                        if isinstance(context, ContinuationContext):
+                            return "invalid_analyzer"
+                        raise InvalidAnalyzer("Managed workflow execution requires authorization.")
+                    try:
+                        await self._managed_assignment.check_result_access(context.call_context)
+                    except UnsupportedOperationError:
+                        if isinstance(context, ContinuationContext):
+                            return "authorization_expired"
+                        raise
+                if isinstance(context, ManagedRequestContext) and context.is_managed:
+                    try:
+                        managed_context, analyzer = self._managed_dependencies(
+                            resources, owner, managed_run
+                        )
+                    except InvalidAnalyzer:
+                        if isinstance(context, ContinuationContext):
+                            # Raising would let the SDK fail an otherwise answerable task.
+                            return "invalid_analyzer"
+                        raise
+            finally:
+                # The scoped analyzer now owns any credential it needs.
+                managed_run = None
+            if isinstance(context, ContinuationContext):
+                return await self._continue(context, updater, owner, managed_context, analyzer)
+            return await self._start(
+                context, event_queue, updater, owner, managed_context, analyzer
+            )
+
+    def _managed_dependencies(
+        self, resources: ExitStack, owner: str, run: ManagedRunContext | None
+    ) -> tuple[ManagedRepositoryContext, ManagedAnalyzer]:
+        factory = self._managed_analyzer_factory
+        if run is None or factory is None:
+            run = None
+            raise InvalidAnalyzer("Managed workflow execution requires a matching analyzer.")
+        managed = run.managed_context
+        analyzer = None
+        try:
+            if (
+                managed.repository.owner_id == owner
+                and run.resolved_repository.binding == managed.repository
+            ):
+                analyzer = resources.enter_context(factory(run.resolved_repository))
+        except Exception:
+            # Keep adapter error details out of SDK errors and diagnostics.
+            analyzer = None
+        finally:
+            run = None
+        if analyzer is None:
+            raise InvalidAnalyzer("Managed workflow execution requires an available analyzer.")
+        self._orchestrator.validate_analyzer(owner, managed, analyzer)
+        return managed, analyzer
+
+    async def _start(
+        self,
+        context: RequestContext,
+        event_queue: EventQueue,
+        updater: TaskUpdater,
+        owner: str,
+        managed_context: ManagedRepositoryContext | None,
+        analyzer: ManagedAnalyzer | None,
+    ) -> str:
 
         try:
             description = _user_input(context, include_work_items=True)
@@ -240,13 +359,24 @@ class PreFlightAgentExecutor(AgentExecutor):
             description,
             task=TaskIdentity(updater.task_id, updater.context_id),
             on_claimed=lambda: self._start_work(updater),
+            managed_context=managed_context,
+            managed_analyzer=analyzer,
         )
         return await self._publish(updater, workflow)
 
     async def _continue(
-        self, context: ContinuationContext, updater: TaskUpdater, owner: str
+        self,
+        context: ContinuationContext,
+        updater: TaskUpdater,
+        owner: str,
+        managed_context: ManagedRepositoryContext | None,
+        analyzer: ManagedAnalyzer | None,
     ) -> str:
         task = context.current_task
+        reservation = context.reservation
+        postgres = isinstance(self._store, PostgresWorkflowStore)
+        if managed_context is not None and (not postgres or reservation is None):
+            return "stale_reply"
         try:
             binding = await self._store.find_task(owner, updater.task_id)
         except WorkflowPersistenceError:
@@ -260,9 +390,13 @@ class PreFlightAgentExecutor(AgentExecutor):
             or binding.context_id != updater.context_id
             or task.status.state != TaskState.TASK_STATE_INPUT_REQUIRED
             or (
-                context.reservation is not None
+                reservation is not None
                 and (
-                    binding != context.reservation.binding
+                    binding != reservation.binding
+                    or updater.task_id != reservation.task_id
+                    or context.message is None
+                    or context.message.message_id != reservation.reply_id
+                    or binding.prompt_version != context.workflow_version
                     or task.status.message.message_id != binding.prompt_id
                 )
             )
@@ -270,16 +404,20 @@ class PreFlightAgentExecutor(AgentExecutor):
             return "stale_reply"
         try:
             workflow = await self._orchestrator.get(owner, binding.workflow_id)
+        except WorkflowNotFound:
+            return "stale_reply"
         except WorkflowPersistenceError:
             event("workflow.reply_read_failed", level=logging.ERROR)
             return "reply_read_failed"
         if (
-            workflow.state is not WorkflowState.AWAITING_ANSWERS
+            workflow.managed_context != managed_context
+            or workflow.state is not WorkflowState.AWAITING_ANSWERS
             or workflow.version != context.workflow_version
         ):
             # The SDK may queue replies admitted against the same prompt.
             # A reply queued for an earlier version can never claim a later round.
             return "stale_reply"
+        self._orchestrator.validate_analyzer(workflow.owner_id, workflow.managed_context, analyzer)
 
         try:
             text = _user_input(context, include_work_items=False)
@@ -290,9 +428,9 @@ class PreFlightAgentExecutor(AgentExecutor):
             await self._request_input(updater, workflow, retry=True)
             return "input_required"
 
-        if isinstance(self._store, PostgresWorkflowStore) and context.reservation is not None:
+        if isinstance(self._store, PostgresWorkflowStore) and reservation is not None:
             try:
-                running = await self._store.claim_reply(owner, context.reservation, submission)
+                running = await self._store.claim_reply(owner, reservation, submission)
             except (WorkflowVersionConflict, InvalidWorkflowTransition):
                 return "stale_reply"
             except WorkflowPersistenceError:
@@ -301,7 +439,7 @@ class PreFlightAgentExecutor(AgentExecutor):
                 event("workflow.reply_claim_failed", level=logging.ERROR)
                 return "reply_claim_failed"
             updated = await self._orchestrator.run_claimed(
-                running, on_claimed=lambda: self._start_work(updater)
+                running, on_claimed=lambda: self._start_work(updater), managed_analyzer=analyzer
             )
             return await self._publish(updater, updated)
         try:
@@ -341,7 +479,7 @@ class PreFlightAgentExecutor(AgentExecutor):
             event("task.state", state="TASK_STATE_CANCELED")
             return "cancelled"
         if workflow.state is not WorkflowState.COMPLETED or workflow.final_result is None:
-            await updater.failed(updater.new_agent_message(parts=[Part(text=ANALYSIS_FAILED_TEXT)]))
+            await updater.failed(updater.new_agent_message(parts=[analysis_failure_part(workflow)]))
             event("task.state", state="TASK_STATE_FAILED")
             return "failed"
 
@@ -376,6 +514,8 @@ class PreFlightAgentExecutor(AgentExecutor):
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
         # The SDK cancels execute() after this hook publishes the terminal state.
         updater = _task_updater(context, event_queue)
+        if self._managed_assignment is not None:
+            require_managed_task_access(context.call_context, updater.task_id)
         await self.cancel_waiting(updater.task_id, context.call_context)
         await updater.cancel()
         event(

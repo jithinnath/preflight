@@ -4,7 +4,7 @@ from threading import Lock
 from typing import Protocol
 from uuid import UUID
 
-from preflight.workflow.models import Workflow, WorkflowEvent
+from preflight.workflow.models import ManagedRepositoryContext, Workflow, WorkflowEvent
 from preflight.workflow.policy import ClarificationPolicy
 
 
@@ -38,6 +38,7 @@ class WorkflowStore(Protocol):
         *,
         policy: ClarificationPolicy,
         task: TaskIdentity | None = None,
+        managed_context: ManagedRepositoryContext | None = None,
     ) -> Workflow:
         """Create a workflow at version zero for the given owner."""
         ...
@@ -75,8 +76,11 @@ class InMemoryWorkflowStore:
         *,
         policy: ClarificationPolicy,
         task: TaskIdentity | None = None,
+        managed_context: ManagedRepositoryContext | None = None,
     ) -> Workflow:
-        workflow = Workflow.create(owner_id, description, policy=policy)
+        workflow = Workflow.create(
+            owner_id, description, policy=policy, managed_context=managed_context
+        )
         with self._lock:
             if task is not None:
                 key = (owner_id, task.task_id)

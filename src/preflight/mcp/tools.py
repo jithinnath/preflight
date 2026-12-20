@@ -32,7 +32,7 @@ _MAX_DISCOVERY_PAGES = 100
 _MAX_DISCOVERED_TOOLS = 64
 _MAX_CATALOG_BYTES = 128 * 1024
 _MAX_CURSOR_BYTES = 1024
-_MAX_RESULT_BYTES = 50_000
+MAX_RESULT_BYTES = 50_000
 _MCP_TOOL_NAME = re.compile(r"[A-Za-z0-9._-]{1,128}")
 
 
@@ -64,10 +64,7 @@ def _normalize_result(
     if reply.is_error:
         return ToolResult.failure("MCP_TOOL_ERROR", "MCP server reported a tool failure")
     result = normalize_content(reply)
-    if (
-        result.success
-        and len(result.model_dump_json(warnings="error").encode()) > _MAX_RESULT_BYTES
-    ):
+    if result.success and len(result.model_dump_json(warnings="error").encode()) > MAX_RESULT_BYTES:
         return ToolResult.failure("MCP_RESULT_TOO_LARGE", "MCP response exceeded the size limit")
     return result
 
@@ -218,7 +215,7 @@ async def register_mcp_tools(
                 handler=handler,
                 purpose=purpose,
                 source=f"mcp:{server_name}",
-                argument_byte_limit=_MAX_RESULT_BYTES,
+                argument_byte_limit=MAX_RESULT_BYTES,
             )
         )
     registry.register_all(tools)

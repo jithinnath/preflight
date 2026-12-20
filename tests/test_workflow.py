@@ -2,6 +2,7 @@ import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from dataclasses import FrozenInstanceError
 from functools import partial
 from threading import Barrier
 from unittest.mock import AsyncMock, Mock
@@ -9,10 +10,11 @@ from uuid import uuid4
 
 import pytest
 from openai.types.chat import ChatCompletionMessage
+from pydantic import ValidationError
 
 from preflight import runtime
 from preflight.agent.models import AgentStatus, RepositoryEvidenceStatus
-from preflight.mcp.github import GitHubRepository
+from preflight.mcp.github import EnvironmentGitHubAuth, GitHubRepository
 from preflight.models import AnalysisResult, ClarificationQuestion, Requirement, RequirementAnalysis
 from preflight.prompts import CLARIFICATION_CONTEXT_PROMPT
 from preflight.workflow import WorkflowOrchestrator
@@ -20,14 +22,17 @@ from preflight.workflow.models import (
     AnalysisCancelled,
     AnalysisFailed,
     AnalysisFinished,
+    AnalysisInterrupted,
     ClarificationAnswer,
     InvalidWorkflowTransition,
+    ManagedRepositoryContext,
     ResumeAnalysis,
     StartAnalysis,
     SubmitAnswers,
     Workflow,
     WorkflowState,
 )
+from preflight.workflow.orchestrator import InvalidAnalyzer, ManagedAnalyzer
 from preflight.workflow.policy import ClarificationDecision, ClarificationPolicy
 from preflight.workflow.store import (
     InMemoryWorkflowStore,
@@ -65,6 +70,170 @@ def ready():
 
 def answer(text="30 minutes"):
     return ClarificationAnswer("reset-link-expiry", text)
+
+
+@pytest.mark.parametrize(
+    "issue_id",
+    ["", "0", "01", "1" * 21, "\uff11\uff12", "1\n", " 1", "-1", "ABC-1", 123, b"123", True],
+)
+def test_managed_context_rejects_invalid_jira_issue_id(managed_context_for, issue_id):
+    data = managed_context_for("owner").model_dump() | {"jira_issue_id": issue_id}
+    with pytest.raises(ValidationError, match="Invalid Jira issue ID") as exc:
+        ManagedRepositoryContext.model_validate(data)
+    assert "input_value" not in str(exc.value)
+
+
+def test_managed_context_is_frozen_and_identity_only(managed_context_for):
+    context = managed_context_for("owner")
+    data = context.model_dump(mode="json")
+    assert set(data) == {"jira_issue_id", "repository"}
+    assert set(data["repository"]) == {
+        "owner_id",
+        "jira_project_id",
+        "connection_id",
+        "provider",
+        "repository_owner",
+        "repository_name",
+    }
+    assert ManagedRepositoryContext.model_validate(data) == context
+    assert (
+        ManagedRepositoryContext.model_validate(data | {"jira_issue_id": "9" * 20}).jira_issue_id
+        == "9" * 20
+    )
+    for invalid in (
+        data | {"oauth_token": "private"},
+        data | {"repository": data["repository"] | {"credential_id": "private"}},
+    ):
+        with pytest.raises(ValidationError, match="Extra inputs") as exc:
+            ManagedRepositoryContext.model_validate(invalid)
+        assert "private" not in str(exc.value)
+    with pytest.raises(ValidationError, match="frozen"):
+        context.jira_issue_id = "2"
+    with pytest.raises(ValidationError, match="frozen"):
+        context.repository.repository_name = "other"
+    workflow = Workflow.create(
+        "owner", "Plan", policy=ClarificationPolicy(), managed_context=context
+    )
+    with pytest.raises(FrozenInstanceError):
+        workflow.managed_context = None  # pyright: ignore[reportAttributeAccessIssue]
+    with pytest.raises(ValueError, match="must match"):
+        Workflow.create("other", "Plan", policy=ClarificationPolicy(), managed_context=context)
+
+
+@pytest.mark.anyio
+async def test_in_memory_managed_context_survives_all_transitions(managed_context_for, result):
+    store = InMemoryWorkflowStore()
+    context = managed_context_for("owner")
+    start, finish = StartAnalysis(), AnalysisFinished(result)
+    submit = SubmitAnswers(1, (answer(),))
+    for events, state in (
+        ((start, finish, submit, start, finish), WorkflowState.COMPLETED),
+        ((start, finish, ResumeAnalysis(submit), finish), WorkflowState.COMPLETED),
+        ((start, AnalysisFailed()), WorkflowState.FAILED),
+        ((AnalysisInterrupted(),), WorkflowState.FAILED),
+        ((start, AnalysisInterrupted()), WorkflowState.FAILED),
+        ((start, AnalysisCancelled()), WorkflowState.CANCELLED),
+        ((start, finish, AnalysisCancelled()), WorkflowState.CANCELLED),
+    ):
+        workflow = await store.create(
+            "owner", "Plan", policy=ClarificationPolicy(max_rounds=1), managed_context=context
+        )
+        assert await store.get("owner", workflow.id) == workflow
+        assert workflow.managed_context == context
+        with pytest.raises(WorkflowNotFound):
+            await store.get("other", workflow.id)
+        for event in events:
+            workflow = await store.update(
+                "owner", workflow.id, expected_version=workflow.version, event=event
+            )
+            assert workflow.managed_context == context
+            assert await store.get("owner", workflow.id) == workflow
+        assert workflow.state is state
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mismatch", [False, True], ids=["missing", "wrong_binding"])
+async def test_managed_workflow_rejects_invalid_analyzer_before_mutation(
+    managed_context_for, result, mismatch
+):
+    analyze = AsyncMock()
+    managed = AsyncMock(return_value=result)
+    on_claimed = AsyncMock()
+    store = InMemoryWorkflowStore()
+    context = managed_context_for("owner")
+    orchestrator = WorkflowOrchestrator(analyze=analyze, store=store, policy=ClarificationPolicy())
+    invalid = (
+        ManagedAnalyzer(managed_context_for("other").repository, managed) if mismatch else None
+    )
+    create = store.create = AsyncMock(wraps=store.create)
+    with pytest.raises(InvalidAnalyzer, match="requires a matching analyzer"):
+        await orchestrator.start(
+            "owner",
+            "Plan",
+            managed_context=context,
+            managed_analyzer=invalid,
+            on_claimed=on_claimed,
+        )
+    create.assert_not_awaited()
+    on_claimed.assert_not_awaited()
+    waiting = await orchestrator.start(
+        "owner",
+        "Plan",
+        managed_context=context,
+        managed_analyzer=ManagedAnalyzer(context.repository, managed),
+    )
+    assert waiting.state is WorkflowState.AWAITING_ANSWERS
+    submission = SubmitAnswers(1, (answer(),))
+    with pytest.raises(InvalidAnalyzer, match="requires a matching analyzer"):
+        await orchestrator.resume(
+            "owner",
+            waiting.id,
+            expected_version=waiting.version,
+            submission=submission,
+            on_claimed=on_claimed,
+            managed_analyzer=invalid,
+        )
+    assert await store.get("owner", waiting.id) == waiting
+    running = await store.update(
+        "owner", waiting.id, expected_version=waiting.version, event=ResumeAnalysis(submission)
+    )
+    with pytest.raises(InvalidAnalyzer, match="requires a matching analyzer"):
+        await orchestrator.run_claimed(running, managed_analyzer=invalid, on_claimed=on_claimed)
+    failed = await store.get("owner", waiting.id)
+    assert failed.state is WorkflowState.FAILED
+    assert failed.managed_context == context
+    analyze.assert_not_called()
+    managed.assert_awaited_once()
+    on_claimed.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_operator_workflow_rejects_managed_analyzer(managed_context_for, result):
+    operator = AsyncMock(return_value=result)
+    managed = AsyncMock()
+    analyzer = ManagedAnalyzer(managed_context_for("owner").repository, managed)
+    store = InMemoryWorkflowStore()
+    orchestrator = WorkflowOrchestrator(analyze=operator, store=store, policy=ClarificationPolicy())
+    with pytest.raises(InvalidAnalyzer, match="Operator workflows"):
+        await orchestrator.start("owner", "Plan", managed_analyzer=analyzer)
+    waiting = await orchestrator.start("owner", "Plan")
+    submission = SubmitAnswers(1, (answer(),))
+    with pytest.raises(InvalidAnalyzer, match="Operator workflows"):
+        await orchestrator.resume(
+            "owner",
+            waiting.id,
+            expected_version=waiting.version,
+            submission=submission,
+            managed_analyzer=analyzer,
+        )
+    running = await store.update(
+        "owner", waiting.id, expected_version=waiting.version, event=ResumeAnalysis(submission)
+    )
+    with pytest.raises(InvalidAnalyzer, match="Operator workflows"):
+        await orchestrator.run_claimed(running, managed_analyzer=analyzer)
+    assert (await store.get("owner", waiting.id)).state is WorkflowState.FAILED
+    operator.assert_awaited_once()
+    managed.assert_not_awaited()
 
 
 @pytest.mark.parametrize("limit", [-1, 3, 1.5, True])
@@ -593,8 +762,9 @@ async def test_runtime_releases_resources_before_publishing_each_round(monkeypat
         events.append(resource)
 
     @asynccontextmanager
-    async def connect(registry, selected_repository):
+    async def connect(registry, selected_repository, *, authentication):
         assert selected_repository == repository
+        assert isinstance(authentication, EnvironmentGitHubAuth)
         registries.append(registry)
         try:
             yield

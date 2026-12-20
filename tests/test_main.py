@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 from pathlib import Path
@@ -53,7 +54,10 @@ def test_cli_loads_dotenv_and_prints_analysis(cli, analysis_payload, capsys):
     assert captured.err == ""
 
 
-def test_cli_uses_selected_repo_and_finalizes_at_limit(cli, analysis_payload, tmp_path, capsys):
+@pytest.mark.parametrize("limit", ["cli", "primary_request_budget"])
+def test_cli_uses_selected_repo_and_finalizes_at_limit(
+    cli, analysis_payload, tmp_path, capsys, monkeypatch, limit
+):
     repo = tmp_path / "selected"
     repo.mkdir()
     (repo / "evidence.py").touch()
@@ -70,7 +74,9 @@ def test_cli_uses_selected_repo_and_finalizes_at_limit(cli, analysis_payload, tm
     )
     client.generate.return_value = RequirementAnalysis.model_validate(analysis_payload)
 
-    assert main(["--repo", str(repo), "--max-iterations", "1"]) == 0
+    if limit == "primary_request_budget":
+        monkeypatch.setenv("LLM_MAX_PRIMARY_REQUESTS", "2")
+    assert main(["--repo", str(repo), "--max-iterations", "1" if limit == "cli" else "15"]) == 0
 
     client.complete.assert_awaited_once()
     messages = client.generate.call_args.args[0]
@@ -79,6 +85,21 @@ def test_cli_uses_selected_repo_and_finalizes_at_limit(cli, analysis_payload, tm
     assert result["investigation_status"] == "max_iterations"
     assert result["investigation_iterations"] == 1
     assert result["repository_evidence_status"] == "available"
+
+
+def test_cli_analysis_deadline_closes_the_model_client(cli, monkeypatch, capsys):
+    monkeypatch.setenv("LLM_ANALYSIS_TIMEOUT_SECONDS", "1")
+    client = cli.client.return_value
+
+    async def blocked(*args, **kwargs):
+        await asyncio.Future()
+
+    client.complete.side_effect = blocked
+    client.generate.side_effect = blocked
+    assert main([]) == 1
+    client.aclose.assert_awaited_once()
+    client.generate.assert_awaited_once()
+    assert capsys.readouterr().err == "Error: LLM request failed (analysis_timeout).\n"
 
 
 def test_cli_rejects_blank_input_without_calling_provider(cli, monkeypatch, capsys):

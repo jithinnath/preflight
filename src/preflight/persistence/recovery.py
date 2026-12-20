@@ -8,9 +8,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from preflight.a2a.presentation import (
     ANALYSIS_ARTIFACT_NAME,
-    ANALYSIS_FAILED_TEXT,
     OutputProfile,
     analysis_artifact,
+    analysis_failure_part,
     clarification_part,
     completion_part,
 )
@@ -149,8 +149,8 @@ async def _reconcile_task(
             _restore_artifact(task, workflow)
         _set_status(task, target, _agent_message(task, completion_part(workflow)))
     elif target == TaskState.TASK_STATE_FAILED:
-        message = _RETRY_ANALYSIS if interrupted else ANALYSIS_FAILED_TEXT
-        _set_status(task, target, _agent_message(task, Part(text=message)))
+        part = Part(text=_RETRY_ANALYSIS) if interrupted else analysis_failure_part(workflow)
+        _set_status(task, target, _agent_message(task, part))
     else:
         _set_status(task, target)
     await write_task_snapshot(session, row, task)

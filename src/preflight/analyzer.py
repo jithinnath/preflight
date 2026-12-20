@@ -2,6 +2,7 @@ import logging
 
 from openai.types.chat import ChatCompletionMessageParam
 
+from preflight.agent.models import AgentResult, AgentStatus
 from preflight.agent.runner import AgentRunner
 from preflight.diagnostics import event, task_trace
 from preflight.llm import LLMClient
@@ -11,6 +12,7 @@ from preflight.prompts import (
     FINALIZATION_PROMPT,
     INVESTIGATION_PROMPT,
 )
+from preflight.usage import Reservation
 
 
 class RequirementAnalyzer:
@@ -33,7 +35,9 @@ class RequirementAnalyzer:
             initial_messages.append(
                 {"role": "user", "content": f"Clarification history (JSON):\n{history}"}
             )
-        investigation = await self.agent.run(initial_messages)
+        investigation = await self.agent.run(
+            initial_messages, reserve_finalization=self._reserve_finalization
+        )
         if task_trace.get() is not None:
             event(
                 "runner.exit",
@@ -42,7 +46,31 @@ class RequirementAnalyzer:
                 iterations=investigation.iterations,
                 repository_evidence=investigation.repository_evidence_status.value,
             )
-        messages: list[ChatCompletionMessageParam] = [
+        analysis = await self.llm.generate(
+            self._finalization_messages(investigation), RequirementAnalysis
+        )
+        if investigation.status is AgentStatus.BUDGET_EXHAUSTED:
+            analysis = analysis.model_copy(
+                update={
+                    "summary": "Provisional analysis. Investigation stopped at its budget. "
+                    + analysis.summary
+                }
+            )
+        return AnalysisResult(
+            investigation_status=investigation.status,
+            investigation_iterations=investigation.iterations,
+            repository_evidence_status=investigation.repository_evidence_status,
+            analysis=analysis,
+        )
+
+    def _reserve_finalization(self, investigation: AgentResult) -> Reservation:
+        return self.llm.finalization_reservation(
+            self._finalization_messages(investigation), RequirementAnalysis
+        )
+
+    @staticmethod
+    def _finalization_messages(investigation: AgentResult) -> list[ChatCompletionMessageParam]:
+        return [
             *investigation.messages,
             {
                 "role": "user",
@@ -53,9 +81,3 @@ class RequirementAnalyzer:
                 ),
             },
         ]
-        return AnalysisResult(
-            investigation_status=investigation.status,
-            investigation_iterations=investigation.iterations,
-            repository_evidence_status=investigation.repository_evidence_status,
-            analysis=await self.llm.generate(messages, RequirementAnalysis),
-        )

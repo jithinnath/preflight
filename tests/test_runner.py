@@ -71,6 +71,7 @@ async def test_batches_tool_responses_in_order_and_completes_on_last_turn(runner
     assert first.kwargs == {
         "messages": messages,
         "tools": runner.registry.get_definitions(),
+        "finalization_reserve": None,
     }
     assert second.kwargs["messages"] == result.messages[:-1]
     assert set(result.messages[1]) == {"role", "tool_calls"}

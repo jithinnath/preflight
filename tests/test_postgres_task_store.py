@@ -237,7 +237,9 @@ async def test_filters_and_cursor_pagination(tasks, owners):
             await tasks.list(ListTasksRequest(page_token=token), owner)
 
 
-async def test_association_constraints_and_cancel_transaction(engine, tasks, owners):
+async def test_association_constraints_and_cancel_transaction(
+    engine, tasks, owners, managed_context_for
+):
     owner, _ = owners
     owner_id, other_id = map(authenticated_task_owner, owners)
     sessions = create_session_factory(engine)
@@ -246,6 +248,7 @@ async def test_association_constraints_and_cancel_transaction(engine, tasks, own
     snapshot = task_for("associated", state=TaskState.TASK_STATE_SUBMITTED)
     version = await put(tasks, snapshot, owner)
     identity = TaskIdentity(snapshot.id, snapshot.context_id)
+    context = managed_context_for(owner_id)
     for wrong_owner, wrong_identity in (
         (other_id, identity),
         (owner_id, TaskIdentity(snapshot.id, "wrong context")),
@@ -256,7 +259,9 @@ async def test_association_constraints_and_cancel_transaction(engine, tasks, own
 
     async def bind():
         try:
-            return await workflows.create(owner_id, "Plan", policy=policy, task=identity)
+            return await workflows.create(
+                owner_id, "Plan", policy=policy, task=identity, managed_context=context
+            )
         except WorkflowVersionConflict:
             return None
 
@@ -306,7 +311,9 @@ async def test_association_constraints_and_cancel_transaction(engine, tasks, own
 
     canceled = task_for(snapshot.id, state=TaskState.TASK_STATE_CANCELED)
     await put(tasks, canceled, owner, version)
-    assert (await workflows.get(owner_id, workflow.id)).state is WorkflowState.CANCELLED
+    cancelled = await workflows.get(owner_id, workflow.id)
+    assert cancelled.state is WorkflowState.CANCELLED
+    assert cancelled.managed_context == context
     await tasks.delete(snapshot.id, owner)
     assert await workflows.find_task(owner_id, snapshot.id) is None
     assert not await workflows.record_reply(owner_id, snapshot.id, "reply")

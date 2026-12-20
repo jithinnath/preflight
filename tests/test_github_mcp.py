@@ -5,23 +5,48 @@ import logging
 import signal
 import traceback
 from contextlib import asynccontextmanager, contextmanager, nullcontext
+from dataclasses import asdict
 from pathlib import Path
+from pickle import dumps
+from typing import cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from httpx2 import AsyncByteStream, AsyncClient, ConnectError, MockTransport, ReadError, Response
+from httpx2 import (
+    AsyncByteStream,
+    AsyncClient,
+    ByteStream,
+    ConnectError,
+    MockTransport,
+    ReadError,
+    Response,
+)
 from openai.types.chat import ChatCompletionMessage, ChatCompletionMessageFunctionToolCall
 from openai.types.chat.chat_completion_message_function_tool_call import Function
 
+from preflight import runtime
 from preflight.main import main
 from preflight.mcp import MCPSetupError, connection
 from preflight.mcp import http as mcp_http
-from preflight.mcp.github import GITHUB_MCP_ENDPOINT, GitHubRepository, connect_github_tools
-from preflight.models import RequirementAnalysis
+from preflight.mcp.github import (
+    GITHUB_MCP_ENDPOINT,
+    ExplicitGitHubAuth,
+    GitHubAuthentication,
+    GitHubRepository,
+    connect_github_tools,
+)
+from preflight.models import Requirement, RequirementAnalysis
+from preflight.repository_config.encryption import CredentialPlaintext
+from preflight.repository_config.github_validation import (
+    GitHubConnectionError,
+    validate_github_connection,
+)
 from preflight.tools.executor import ToolExecutor
 from preflight.tools.registry import ToolRegistry
+from preflight.tools.repository import RepositoryTools
 
 PAT = "github_pat_mock_only_credential"
+EXPLICIT_PAT = "synthetic_explicit_pat"
 REPO = GitHubRepository.parse("Owner/Example")
 RECORDING = json.loads((Path(__file__).parent / "fixtures/github_mcp_recording.json").read_text())
 FILE = RECORDING["tools"]["get_file_contents"]
@@ -31,7 +56,9 @@ FILE_ARGS = '{"owner":"owner","repo":"example","path":"README.md"}'
 
 
 class MockGitHub:
-    def __init__(self):
+    def __init__(self, token=PAT, session_id="test-session"):
+        self.token = token
+        self.session_id = session_id
         self.requests = []
         self.clients = []
         self.tools = [
@@ -57,10 +84,12 @@ class MockGitHub:
         body = json.loads(request.content) if request.content else {}
         self.requests.append((request, body))
         assert str(request.url) == GITHUB_MCP_ENDPOINT
-        assert request.headers["Authorization"] == f"Bearer {PAT}"
+        assert request.headers["Authorization"] == f"Bearer {self.token}"
         assert request.headers["X-MCP-Toolsets"] == "repos"
         assert request.headers["X-MCP-Readonly"] == "true"
         method = body.get("method", request.method)
+        if method != "initialize":
+            assert request.headers["Mcp-Session-Id"] == self.session_id
         if method in self.overrides:
             return await self.overrides[method](body)
         match method:
@@ -72,12 +101,11 @@ class MockGitHub:
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": "mock-github", "version": "1"},
                     },
-                    headers={"Mcp-Session-Id": "test-session"},
+                    headers={"Mcp-Session-Id": self.session_id},
                 )
             case "notifications/initialized":
                 return Response(202)
             case "DELETE":
-                assert request.headers["Mcp-Session-Id"] == "test-session"
                 assert request.headers["MCP-Protocol-Version"] == "2025-11-25"
                 return Response(204)
             case "GET":
@@ -197,6 +225,225 @@ async def test_invalid_auth_fails_before_connecting(github, monkeypatch, token):
         async with connect_github_tools(ToolRegistry(), REPO):
             pytest.fail("invalid credential accepted")
     assert github.clients == []
+
+
+@pytest.fixture
+def forbid_operator_auth(monkeypatch):
+    loader = Mock(side_effect=AssertionError("operator credential loader called"))
+    monkeypatch.setattr("preflight.mcp.github._read_token", loader)
+    yield
+    loader.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("operator_pat", [None, PAT])
+async def test_explicit_auth_ignores_operator_environment(
+    monkeypatch, caplog, forbid_operator_auth, operator_pat
+):
+    if operator_pat is None:
+        monkeypatch.delenv("GITHUB_PERSONAL_ACCESS_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("GITHUB_PERSONAL_ACCESS_TOKEN", operator_pat)
+    monkeypatch.setenv("GITHUB_MCP_URL", "https://untrusted.invalid/mcp/")
+    wire = MockGitHub(EXPLICIT_PAT)
+    monkeypatch.setattr(mcp_http, "AsyncClient", wire.client)
+    auth = ExplicitGitHubAuth(CredentialPlaintext(EXPLICIT_PAT))
+
+    registry = ToolRegistry()
+    with caplog.at_level(logging.DEBUG):
+        async with connect_github_tools(registry, REPO, authentication=auth):
+            executor = ToolExecutor(registry)
+            denied = await executor.execute(
+                "github__get_file_contents", '{"owner":"other","repo":"Example"}'
+            )
+            assert denied.error and denied.error.code == "GITHUB_REPOSITORY_SCOPE"
+            assert wire.calls == []
+            assert (
+                await executor.execute("github__get_file_contents", FILE_ARGS)
+            ).data == "Repository README"
+            wire.result = {"content": [{"type": "text", "text": EXPLICIT_PAT}]}
+            filtered = await executor.execute("github__get_file_contents", FILE_ARGS)
+            assert filtered.error and filtered.error.code == "MCP_SENSITIVE_RESULT"
+            assert EXPLICIT_PAT not in filtered.model_dump_json()
+
+    assert wire.clients[0].is_closed
+    assert EXPLICIT_PAT not in repr((auth, wire.requests, wire.clients, registry.get_definitions()))
+    assert EXPLICIT_PAT not in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("value", [None, "", "contains spaces", "header\r\ninjection", "é", 17])
+async def test_managed_runtime_fails_closed(github, monkeypatch, forbid_operator_auth, value):
+    llm = Mock()
+    monkeypatch.setattr(runtime, "LLMClient", llm)
+    credential = None if value is None else CredentialPlaintext(value)
+    with pytest.raises(MCPSetupError, match=r"^Supply a valid explicit GitHub credential\.$"):
+        await runtime.analyze_managed_requirement(
+            Requirement(description="Inspect README"),
+            REPO,
+            1,
+            credential=cast(CredentialPlaintext, credential),
+        )
+    assert github.clients == []
+    llm.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_missing_authentication_source_does_not_load_operator_pat(
+    github, forbid_operator_auth
+):
+    with pytest.raises(MCPSetupError, match="Supply a valid explicit GitHub credential"):
+        async with connect_github_tools(
+            ToolRegistry(), REPO, authentication=cast(GitHubAuthentication, None)
+        ):
+            pytest.fail("connected without an authentication source")
+    assert github.clients == []
+
+
+@pytest.mark.anyio
+async def test_explicit_auth_rejected_for_local_repository(tmp_path, github, monkeypatch):
+    llm = Mock()
+    monkeypatch.setattr(runtime, "LLMClient", llm)
+    with pytest.raises(ValueError, match="GitHub authentication requires a GitHub repository"):
+        await runtime.analyze_requirement(
+            Requirement(description="Inspect README"),
+            RepositoryTools(tmp_path),
+            1,
+            github_auth=ExplicitGitHubAuth(CredentialPlaintext(EXPLICIT_PAT)),
+        )
+    assert github.clients == []
+    llm.assert_not_called()
+
+
+def test_explicit_auth_does_not_serialize_credential():
+    auth = ExplicitGitHubAuth(CredentialPlaintext(EXPLICIT_PAT))
+    assert EXPLICIT_PAT not in repr(auth) + repr(auth.credential)
+    for serialize in (asdict, dumps):
+        with pytest.raises(TypeError, match="Credential plaintext cannot be serialized") as caught:
+            serialize(auth)
+        assert EXPLICIT_PAT not in repr(caught.value)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cancel_first", [False, True], ids=["failure", "cancellation"])
+async def test_concurrent_managed_runs_isolate_credentials_and_sessions(
+    github, monkeypatch, analysis_payload, forbid_operator_auth, cancel_first
+):
+    first = MockGitHub(EXPLICIT_PAT, "first-session")
+    second = MockGitHub("synthetic_second_pat", "second-session")
+    repositories = {first: REPO, second: GitHubRepository.parse("Another/Project")}
+    wires = {f"Bearer {wire.token}": wire for wire in repositories}
+    monkeypatch.setattr(
+        mcp_http,
+        "AsyncClient",
+        lambda **kwargs: wires[kwargs["headers"]["Authorization"]].client(**kwargs),
+    )
+    finalizing = {wire: asyncio.Event() for wire in repositories}
+    release = {wire: asyncio.Event() for wire in repositories}
+    registries = {}
+    models = {}
+
+    def wire_for_task():
+        task = asyncio.current_task()
+        assert task is not None
+        return next(wire for wire in repositories if wire.session_id == task.get_name())
+
+    def registry_for_run():
+        registry = ToolRegistry()
+        registries[wire_for_task()] = registry
+        return registry
+
+    def model_for_run():
+        wire = wire_for_task()
+        repo = repositories[wire]
+        wire.result = {"content": [{"type": "text", "text": f"README for {repo.repo}"}]}
+
+        async def complete(*, messages, tools, finalization_reserve):
+            assert f"{repo.owner}/{repo.repo}" in messages[0]["content"]
+            assert all(other.token not in repr((messages, tools)) for other in repositories)
+            return ChatCompletionMessage(
+                role="assistant",
+                tool_calls=[
+                    ChatCompletionMessageFunctionToolCall(
+                        id="repo",
+                        type="function",
+                        function=Function(
+                            name="github__get_file_contents",
+                            arguments=json.dumps({"owner": repo.owner, "repo": repo.repo}),
+                        ),
+                    )
+                ],
+            )
+
+        async def generate(messages, _schema):
+            assert f"README for {repo.repo}" in repr(messages)
+            assert all(other.token not in repr(messages) for other in repositories)
+            assert not wire.clients[0].is_closed
+            assert all(request.method != "DELETE" for request, _ in wire.requests)
+            finalizing[wire].set()
+            await release[wire].wait()
+            assert not wire.clients[0].is_closed
+            if wire is first:
+                raise RuntimeError("Synthetic finalization failure")
+            return RequirementAnalysis.model_validate(analysis_payload)
+
+        model = Mock(complete=complete, generate=generate, aclose=AsyncMock())
+        models[wire] = model
+        return model
+
+    monkeypatch.setattr(runtime, "ToolRegistry", registry_for_run)
+    monkeypatch.setattr(runtime, "LLMClient", model_for_run)
+    tasks = {
+        wire: asyncio.create_task(
+            runtime.analyze_managed_requirement(
+                Requirement(description="Inspect README"),
+                repo,
+                1,
+                credential=CredentialPlaintext(wire.token),
+            ),
+            name=wire.session_id,
+        )
+        for wire, repo in repositories.items()
+    }
+    try:
+        async with asyncio.timeout(5):
+            await asyncio.gather(*(event.wait() for event in finalizing.values()))
+            assert registries[first] is not registries[second]
+            assert first.clients[0] is not second.clients[0]
+            for wire, repo in repositories.items():
+                assert wire.calls == [
+                    {
+                        "name": "get_file_contents",
+                        "arguments": {"owner": repo.owner, "repo": repo.repo},
+                    }
+                ]
+
+            if cancel_first:
+                tasks[first].cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await tasks[first]
+            else:
+                release[first].set()
+                with pytest.raises(RuntimeError, match="Synthetic finalization failure"):
+                    await tasks[first]
+            assert first.clients[0].is_closed and not second.clients[0].is_closed
+            assert not tasks[second].done()
+
+            release[second].set()
+            result = await tasks[second]
+            assert result.repository_evidence_status == "available"
+    finally:
+        for task in tasks.values():
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks.values(), return_exceptions=True)
+
+    assert github.clients == []
+    for wire in repositories:
+        assert wire.clients[0].is_closed
+        assert "authorization" not in wire.clients[0].headers
+        assert (wire.requests[-1][0].method == "DELETE") == (not cancel_first or wire is second)
+        models[wire].aclose.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -361,18 +608,31 @@ async def test_redirects_receive_no_credentials(github, caplog, location):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
-    "tools", [[FILE], [FILE, SEARCH, FILE], [FILE, SEARCH | {"description": PAT}]]
+    ("tools", "explicit"),
+    [
+        ([FILE], False),
+        ([FILE, SEARCH, FILE], False),
+        ([FILE, SEARCH | {"description": PAT}], False),
+        ([FILE, SEARCH | {"description": EXPLICIT_PAT}], True),
+    ],
 )
-async def test_invalid_catalog_remains_atomic_and_closes_connection(github, tools, caplog):
+async def test_invalid_catalog_remains_atomic_and_closes_connection(
+    github, tools, explicit, caplog
+):
     github.tools = tools
+    token = EXPLICIT_PAT if explicit else PAT
+    github.token = token
+    connection_options = (
+        {"authentication": ExplicitGitHubAuth(CredentialPlaintext(token))} if explicit else {}
+    )
     registry = ToolRegistry()
     with caplog.at_level(logging.DEBUG), pytest.raises(MCPSetupError) as error:
-        async with connect_github_tools(registry, REPO):
+        async with connect_github_tools(registry, REPO, **connection_options):
             pytest.fail("unsafe catalog registered")
     assert registry.get_definitions() == []
     assert github.clients[0].is_closed
-    assert PAT not in str(error.value)
-    assert PAT not in caplog.text
+    assert token not in str(error.value)
+    assert token not in caplog.text
 
 
 @pytest.mark.anyio
@@ -462,7 +722,7 @@ async def test_remote_tool_timeout_and_cancellation(github, monkeypatch, cancel)
                 await task
     assert github.clients[0].is_closed
     assert len(github.calls) == 1
-    assert github.requests[-1][0].method == "DELETE"
+    assert (github.requests[-1][0].method == "DELETE") == (not cancel)
 
 
 @pytest.mark.parametrize(
@@ -487,7 +747,7 @@ def test_cli_github_evidence_trace_and_connection_through_finalization(
     monkeypatch.setattr("preflight.main.RepositoryTools", Mock(side_effect=AssertionError("local")))
     monkeypatch.setenv("GITHUB_MCP_URL", GITHUB_MCP_ENDPOINT)
 
-    async def complete(*, messages, tools):
+    async def complete(*, messages, tools, finalization_reserve):
         assert "Owner/Example" in messages[0]["content"]
         assert PAT not in repr((messages, tools))
         assert {item["function"]["name"] for item in tools} == {
@@ -709,28 +969,35 @@ def recorded_spans(monkeypatch):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("method", ["initialize", "tools/list", "tools/call"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["operator", "explicit"])
 async def test_server_error_cannot_reach_sdk_spans_or_public_errors(
-    github, recorded_spans, caplog, method
+    github, recorded_spans, caplog, method, explicit
 ):
+    token = EXPLICIT_PAT if explicit else PAT
+    github.token = token
+    connection_options = (
+        {"authentication": ExplicitGitHubAuth(CredentialPlaintext(token))} if explicit else {}
+    )
+
     async def server_error(body):
-        return github.reply(body, error={"code": -32603, "message": PAT, "data": {"key": PAT}})
+        return github.reply(body, error={"code": -32603, "message": token, "data": {"key": token}})
 
     github.overrides[method] = server_error
     registry = ToolRegistry()
     with caplog.at_level(logging.DEBUG):
         if method == "tools/call":
-            async with connect_github_tools(registry, REPO):
+            async with connect_github_tools(registry, REPO, **connection_options):
                 result = await ToolExecutor(registry).execute(
                     "github__get_file_contents", FILE_ARGS
                 )
                 assert result.error and result.error.code == "MCP_PROTOCOL_ERROR"
-                assert PAT not in result.model_dump_json()
+                assert token not in result.model_dump_json()
         else:
             with pytest.raises(MCPSetupError) as caught:
-                async with connect_github_tools(registry, REPO):
+                async with connect_github_tools(registry, REPO, **connection_options):
                     pytest.fail("server error accepted")
             assert caught.value.__cause__ is None and caught.value.__context__ is None
-            assert PAT not in "".join(traceback.format_exception(caught.value))
+            assert token not in "".join(traceback.format_exception(caught.value))
     statuses = [
         call
         for name, _, span in recorded_spans
@@ -739,8 +1006,8 @@ async def test_server_error_cannot_reach_sdk_spans_or_public_errors(
     ]
     assert len(statuses) == 1
     assert statuses[0].args[1] == "MCP server reported an error"
-    assert all(PAT not in repr(span.mock_calls) for _, _, span in recorded_spans)
-    assert PAT not in caplog.text
+    assert all(token not in repr(span.mock_calls) for _, _, span in recorded_spans)
+    assert token not in caplog.text
 
 
 @pytest.mark.anyio
@@ -1229,3 +1496,242 @@ async def test_refused_remote_termination_warns_and_closes_client(github, capsys
 
     assert github.clients[0].is_closed
     assert capsys.readouterr().err.splitlines() == [DELETE_WARNING]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("primary_failure", [False, True])
+async def test_repeated_cancellation_during_sdk_exit_skips_delete_and_drains_workers(
+    github, monkeypatch, primary_failure
+):
+    teardown = asyncio.Event()
+    release = asyncio.Event()
+    before = asyncio.all_tasks()
+
+    async def sdk_exit():
+        teardown.set()
+        await release.wait()
+
+    inject_sdk_exit(monkeypatch, sdk_exit)
+
+    async def investigate():
+        async with connect_github_tools(ToolRegistry(), REPO):
+            if primary_failure:
+                raise RuntimeError("Primary analysis failure")
+
+    task = asyncio.create_task(investigate())
+    async with asyncio.timeout(5):
+        await teardown.wait()
+        task.cancel("first cancellation")
+        await asyncio.sleep(0)
+        task.cancel("second cancellation")
+        await asyncio.sleep(0)
+        assert not github.clients[0].is_closed
+        release.set()
+        if primary_failure:
+            with pytest.raises(RuntimeError, match="Primary analysis failure"):
+                await task
+        else:
+            with pytest.raises(asyncio.CancelledError, match="first cancellation"):
+                await task
+
+    assert github.clients[0].is_closed
+    assert "authorization" not in github.clients[0].headers
+    assert all(request.method != "DELETE" for request, _ in github.requests)
+    assert not (asyncio.all_tasks() - before)
+
+
+_ONBOARDING_PAT = "github_pat_fixture_only_synthetic_credential"
+
+
+@pytest.fixture
+def github_validation(github, monkeypatch):
+    github.token = _ONBOARDING_PAT
+    replies = {"/user": {"id": 42}, "/repos/Owner/Example": {"full_name": "owner/example"}}
+    requests = []
+
+    async def rest(request):
+        requests.append(request)
+        assert request.url.host == "api.github.com"
+        assert request.method == "GET"
+        assert request.headers["authorization"] == f"Bearer {_ONBOARDING_PAT}"
+        data = replies[request.url.path]
+        if isinstance(data, int):
+            return Response(
+                data, headers={"Location": "https://other.invalid/"}, text=_ONBOARDING_PAT
+            )
+        return Response(200, stream=ByteStream(json.dumps(data).encode()))
+
+    def client(**kwargs):
+        assert kwargs["follow_redirects"] is False and kwargs["trust_env"] is False
+        return AsyncClient(transport=MockTransport(rest), **kwargs)
+
+    async def read_tools(body):
+        search = {"items": [], "total_count": 0, "incomplete_results": False}
+        result = {
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(search)
+                    if body["params"]["name"] == "search_code"
+                    else "README",
+                }
+            ],
+        }
+        return github.reply(body, result=result)
+
+    github.overrides["tools/call"] = read_tools
+    monkeypatch.setattr("preflight.repository_config.github_validation.httpx2.AsyncClient", client)
+    return replies, requests
+
+
+@pytest.mark.anyio
+async def test_onboarding_validation_probes_both_scoped_tools(github_validation, github, caplog):
+    _, requests = github_validation
+    with caplog.at_level(logging.DEBUG):
+        await validate_github_connection(REPO, CredentialPlaintext(_ONBOARDING_PAT))
+    assert [request.url.path for request in requests] == ["/user", "/repos/Owner/Example"]
+    assert github.calls == [
+        {
+            "name": "get_file_contents",
+            "arguments": {"owner": "Owner", "repo": "Example", "path": "/"},
+        },
+        {"name": "search_code", "arguments": {"query": "repo:Owner/Example readme", "perPage": 1}},
+    ]
+    assert github.clients[0].is_closed
+    assert _ONBOARDING_PAT not in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("path", "reply", "expect"),
+    [
+        ("/user", 401, "expired"),
+        ("/user", {"id": False}, "identity"),
+        ("/repos/Owner/Example", 404, "denied access"),
+        ("/repos/Owner/Example", 403, "organization approval"),
+        ("/repos/Owner/Example", 301, "access information"),
+        ("/repos/Owner/Example", {"full_name": "other/example"}, "identity"),
+    ],
+)
+async def test_onboarding_validation_rejects_unverified_access(
+    github_validation, github, path, reply, expect
+):
+    replies, _ = github_validation
+    replies[path] = reply
+    with pytest.raises(GitHubConnectionError, match=expect) as caught:
+        await validate_github_connection(REPO, CredentialPlaintext(_ONBOARDING_PAT))
+    assert _ONBOARDING_PAT not in str(caught.value)
+    assert not github.calls
+
+
+@pytest.mark.anyio
+async def test_onboarding_requires_fine_grained_pat_and_working_mcp(
+    github_validation, github, caplog
+):
+    _, requests = github_validation
+    with pytest.raises(GitHubConnectionError, match="fine-grained"):
+        await validate_github_connection(REPO, CredentialPlaintext("ghp_synthetic"))
+    assert not requests
+    github.tools = [FILE]
+    with pytest.raises(GitHubConnectionError, match="could not read and search"):
+        await validate_github_connection(REPO, CredentialPlaintext(_ONBOARDING_PAT))
+    github.tools = [FILE, SEARCH]
+    github.overrides.pop("tools/call")
+    github.result = {"isError": True, "content": [{"type": "text", "text": _ONBOARDING_PAT}]}
+    with pytest.raises(GitHubConnectionError, match="could not read and search") as caught:
+        await validate_github_connection(REPO, CredentialPlaintext(_ONBOARDING_PAT))
+    assert _ONBOARDING_PAT not in str(caught.value) + caplog.text
+    assert len(github.calls) == 1  # A failed file read ends the probe.
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("items", "incomplete", "is_error", "outcome"),
+    [
+        ([], False, False, "no_hits"),
+        ([], True, False, "incomplete"),
+        ([{"path": "content-that-must-not-be-logged"}], False, False, "hits"),
+        ([], False, True, "MCP_TOOL_ERROR"),
+        ([], None, False, "MCP_UNSUPPORTED_CONTENT"),
+    ],
+)
+@pytest.mark.parametrize("structured", [False, True])
+async def test_onboarding_distinguishes_search_outcomes(
+    github_validation, github, caplog, items, incomplete, is_error, outcome, structured
+):
+    read_tools = github.overrides["tools/call"]
+
+    async def tools(body):
+        if body["params"]["name"] != "search_code":
+            return await read_tools(body)
+        page = {"items": items, "total_count": len(items), "incomplete_results": incomplete}
+        payload = (
+            {"structuredContent": page, "content": []}
+            if structured
+            else {"content": [{"type": "text", "text": json.dumps(page)}]}
+        )
+        return github.reply(body, result={**payload, "isError": is_error})
+
+    github.overrides["tools/call"] = tools
+    expected = (
+        pytest.raises(GitHubConnectionError, match="could not read and search")
+        if outcome.startswith("MCP_")
+        else nullcontext()
+    )
+    with caplog.at_level(logging.INFO, logger="preflight.diagnostics"), expected:
+        await validate_github_connection(REPO, CredentialPlaintext(_ONBOARDING_PAT))
+    stages = [
+        (entry["stage"], entry["outcome"])
+        for record in caplog.records
+        if record.name == "preflight.diagnostics"
+        and (entry := json.loads(record.message))["event"] == "forge.repository_validation.stage"
+    ]
+    assert stages == [
+        ("rest_identity", "ok"),
+        ("rest_repository", "ok"),
+        ("mcp_initialize", "ok"),
+        ("mcp_discovery", "ok"),
+        ("get_file_contents", "ok"),
+        ("search_code", outcome),
+    ]
+    assert "content-that-must-not-be-logged" not in caplog.text
+    assert _ONBOARDING_PAT not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_onboarding_cleanup_cannot_overturn_success(
+    github_validation, github, monkeypatch, capsys
+):
+    monkeypatch.setattr("preflight.repository_config.github_validation._MCP_SECONDS", 0.25)
+
+    async def slow_delete(_):
+        await asyncio.sleep(0.35)
+        return Response(405)
+
+    github.overrides["DELETE"] = slow_delete
+    await validate_github_connection(REPO, CredentialPlaintext(_ONBOARDING_PAT))
+    assert github.clients[0].is_closed
+    assert capsys.readouterr().err.splitlines() == [DELETE_WARNING]
+
+
+@pytest.mark.anyio
+async def test_onboarding_identifies_search_deadline(
+    github_validation, github, monkeypatch, caplog
+):
+    monkeypatch.setattr("preflight.repository_config.github_validation._MCP_SECONDS", 0.25)
+    read_tools = github.overrides["tools/call"]
+
+    async def tools(body):
+        if body["params"]["name"] == "search_code":
+            await asyncio.Event().wait()
+        return await read_tools(body)
+
+    github.overrides["tools/call"] = tools
+    with (
+        caplog.at_level(logging.INFO, logger="preflight.diagnostics"),
+        pytest.raises(GitHubConnectionError, match="could not read and search"),
+    ):
+        await validate_github_connection(REPO, CredentialPlaintext(_ONBOARDING_PAT))
+    assert '"stage":"search_code","outcome":"timeout"' in caplog.text
+    assert all(request.method != "DELETE" for request, _ in github.requests)
+    assert github.clients[0].is_closed

@@ -15,7 +15,7 @@ from preflight.a2a.presentation import OutputProfile, analysis_artifact, complet
 from preflight.a2a.server import create_app
 from preflight.agent.models import AgentStatus, RepositoryEvidenceStatus
 from preflight.mcp.github import GitHubRepository
-from preflight.models import AnalysisResult, RequirementAnalysis
+from preflight.models import AnalysisFailure, AnalysisResult, RequirementAnalysis
 from preflight.persistence import (
     PostgresWorkflowStore,
     create_session_factory,
@@ -71,7 +71,7 @@ async def save(tasks, task, owner, version=TaskVersion.MISSING):
     )
 
 
-async def seed(stores, owner, *, policy=None, prefix="recovery"):
+async def seed(stores, owner, *, policy=None, prefix="recovery", managed_context=None):
     _, tasks, workflows = stores
     task = Task(
         id=f"{prefix}-{uuid4().hex}",
@@ -86,6 +86,7 @@ async def seed(stores, owner, *, policy=None, prefix="recovery"):
         "Plan",
         policy=policy or ClarificationPolicy(),
         task=TaskIdentity(task.id, task.context_id),
+        managed_context=managed_context,
     )
     return task, version, workflow
 
@@ -235,7 +236,9 @@ async def test_recovery_restores_current_prompt(stores, result, prompt_case):
     assert await tasks.get(task.id, caller(owner)) == snapshot
 
 
-@pytest.mark.parametrize("scenario", ["failed", "cancelled", "ready", "running", "submission"])
+@pytest.mark.parametrize(
+    "scenario", ["failed", "provider_failure", "cancelled", "ready", "running", "submission"]
+)
 async def test_recovery_projects_failure_and_cancellation(stores, scenario):
     sessions, tasks, workflows = stores
     owner = uuid4().hex
@@ -251,8 +254,12 @@ async def test_recovery_projects_failure_and_cancellation(stores, scenario):
         task, _, workflow = await seed(stores, owner)
         if scenario != "ready":
             workflow = await apply(workflows, workflow, StartAnalysis())
-        if scenario in ("failed", "cancelled"):
-            change = AnalysisFailed() if scenario == "failed" else AnalysisCancelled()
+        changes = {
+            "failed": AnalysisFailed(),
+            "provider_failure": AnalysisFailed(AnalysisFailure.AUTHENTICATION),
+            "cancelled": AnalysisCancelled(),
+        }
+        if (change := changes.get(scenario)) is not None:
             workflow = await apply(workflows, workflow, change)
     await recovery.reconcile(sessions, OutputProfile.STANDARD)
     repaired = await tasks.get(task.id, caller(owner))
@@ -262,7 +269,12 @@ async def test_recovery_projects_failure_and_cancellation(stores, scenario):
     else:
         assert repaired.task.status.state == TaskState.TASK_STATE_FAILED
         text = repaired.task.status.message.parts[0].text
-        assert text == "Requirement analysis failed." if scenario == "failed" else "retry" in text
+        if scenario == "failed":
+            assert text == "Requirement analysis failed."
+        elif scenario == "provider_failure":
+            assert "Ask the PreFlight operator to check the model credentials." in text
+        else:
+            assert "retry" in text
     if workflow is not None:
         saved = await workflows.get(owner, workflow.id)
         if scenario in ("ready", "running"):
@@ -363,11 +375,12 @@ async def test_interrupted_reconciliation_rolls_back_pair_and_next_startup_retri
 
 
 async def test_reserved_reply_survives_rollback_and_restart(
-    postgres_url, stores, result, monkeypatch
+    postgres_url, stores, result, monkeypatch, managed_context_for
 ):
     sessions, tasks, workflows = stores
     owner = uuid4().hex
-    task, _, ready = await seed(stores, owner)
+    context = managed_context_for(owner)
+    task, _, ready = await seed(stores, owner, managed_context=context)
     waiting = await apply(
         workflows, await apply(workflows, ready, StartAnalysis()), AnalysisFinished(result)
     )
@@ -417,11 +430,14 @@ async def test_reserved_reply_survives_rollback_and_restart(
         assert claimed.state is WorkflowState.RUNNING
         assert claimed.rounds[-1].answers == submission.answers
         assert claimed.version == waiting.version + 1
+        assert claimed.managed_context == context
+        assert await workflows.get(owner, ready.id) == claimed
 
     app = app_for(postgres_url)
     async with app.router.lifespan_context(app):
         failed = await workflows.get(owner, ready.id)
         assert failed.state is WorkflowState.FAILED and failed.version == claimed.version + 1
+        assert failed.managed_context == context
         snapshot = await tasks.get(task.id, caller(owner))
         assert "Submit a new task" in snapshot.task.status.message.parts[0].text
         assert [entry.message_id for entry in snapshot.task.history] == [

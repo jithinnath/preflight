@@ -1,4 +1,4 @@
-from unittest.mock import create_autospec
+from unittest.mock import ANY, create_autospec
 
 import pytest
 
@@ -45,7 +45,7 @@ async def test_finalizes_with_evidence_and_runner_metadata(status, analysis_payl
 
     result = await RequirementAnalyzer(llm, agent).analyze(requirement)
 
-    agent.run.assert_awaited_once_with(evidence[:2])
+    agent.run.assert_awaited_once_with(evidence[:2], reserve_finalization=ANY)
     llm.generate.assert_awaited_once_with(
         [
             *original_evidence,
@@ -61,7 +61,11 @@ async def test_finalizes_with_evidence_and_runner_metadata(status, analysis_payl
         RequirementAnalysis,
     )
     assert evidence == original_evidence
-    assert result.analysis is expected
+    if status is AgentStatus.BUDGET_EXHAUSTED:
+        assert result.analysis.summary.startswith("Provisional analysis.")
+        assert result.analysis.blocking_questions == expected.blocking_questions
+    else:
+        assert result.analysis is expected
     assert result.investigation_status is status
     assert result.investigation_iterations == 2
     assert result.repository_evidence_status is evidence_status

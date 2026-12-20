@@ -1,10 +1,10 @@
 import json
 import os
 import re
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
-from dataclasses import dataclass
-from typing import cast
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass, field
+from typing import TypeGuard, cast
 
 from mcp.types import CallToolResult, EmbeddedResource, TextContent, TextResourceContents
 from mcp.types import Tool as MCPTool
@@ -12,7 +12,8 @@ from mcp.types import Tool as MCPTool
 from preflight.mcp import MCPSetupError
 from preflight.mcp.connection import sanitize_discovery_errors
 from preflight.mcp.http import connect_http
-from preflight.mcp.tools import register_mcp_tools
+from preflight.mcp.tools import MAX_RESULT_BYTES, register_mcp_tools
+from preflight.repository_config.encryption import CredentialPlaintext
 from preflight.tools.models import JSONValue, ToolArguments, ToolHandler, ToolPurpose, ToolResult
 from preflight.tools.registry import ToolRegistry
 
@@ -29,6 +30,22 @@ _PATH_FILTER = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
 _DOWNLOAD_STATUS = re.compile(
     r"successfully downloaded (?:[a-z]+ )?file(?: \(SHA: [a-f0-9]+\))?", re.I
 )
+
+
+@dataclass(frozen=True, slots=True)
+class EnvironmentGitHubAuth:
+    """Use the operator's GitHub environment configuration."""
+
+
+@dataclass(frozen=True, slots=True)
+class ExplicitGitHubAuth:
+    """Use a credential supplied for this run."""
+
+    credential: CredentialPlaintext = field(repr=False)
+
+
+type GitHubAuthentication = EnvironmentGitHubAuth | ExplicitGitHubAuth
+ENVIRONMENT_GITHUB_AUTH = EnvironmentGitHubAuth()
 
 
 @dataclass(frozen=True)
@@ -110,6 +127,16 @@ def _has_search_hits(data: JSONValue) -> bool:
     return isinstance(data, dict) and isinstance(data.get("items"), list) and bool(data["items"])
 
 
+def _empty_search_page(data: JSONValue) -> bool:
+    return (
+        isinstance(data, dict)
+        and data.get("items") == []
+        and type(data.get("total_count")) is int
+        and data["total_count"] == 0
+        and type(data.get("incomplete_results")) is bool
+    )
+
+
 def _has_text_evidence(name: str, text: str) -> bool:
     text = text.strip()
     if not text or _DOWNLOAD_STATUS.fullmatch(text):
@@ -127,9 +154,14 @@ def _has_text_evidence(name: str, text: str) -> bool:
     return True
 
 
-def _normalize_github_content(name: str, reply: CallToolResult, token: str) -> ToolResult:
-    if token in reply.model_dump_json():
+def _normalize_github_content(
+    name: str, reply: CallToolResult, token: str | None, *, probe: bool = False
+) -> ToolResult:
+    serialized = reply.model_dump_json()
+    if token is None or token in serialized:
         return ToolResult.failure("MCP_SENSITIVE_RESULT", "MCP response contained sensitive data")
+    if probe and name == "search_code" and len(serialized.encode()) > MAX_RESULT_BYTES:
+        return ToolResult.failure("MCP_RESULT_TOO_LARGE", "MCP response exceeded the size limit")
 
     texts: list[str] = []
     resources: list[dict[str, str | None]] = []
@@ -152,9 +184,25 @@ def _normalize_github_content(name: str, reply: CallToolResult, token: str) -> T
             return unsupported
     if resources:
         return ToolResult(success=True, data={"metadata": texts, "resources": resources})
-    if name == "search_code" and reply.structured_content is not None:
+    if name == "search_code":
         data = cast(JSONValue, reply.structured_content)
-        return ToolResult(success=True, data=data) if _has_search_hits(data) else unsupported
+        if probe:
+            if data is None:
+                if len(texts) != 1:
+                    return unsupported
+                try:
+                    data = cast(JSONValue, json.loads(texts[0]))
+                except (ValueError, RecursionError):
+                    return unsupported
+            # Verify that the scoped search was accepted. An incomplete page can
+            # come back after GitHub's search deadline, even with no hits so far.
+            if isinstance(data, dict) and (_has_search_hits(data) or _empty_search_page(data)):
+                if data.get("incomplete_results") is True:
+                    return ToolResult(success=True, data="incomplete")
+                return ToolResult(success=True, data="hits" if data["items"] else "no_hits")
+            return unsupported
+        if data is not None:
+            return ToolResult(success=True, data=data) if _has_search_hits(data) else unsupported
     if any(_has_text_evidence(name, text) for text in texts):
         return ToolResult(success=True, data="\n".join(texts))
     return unsupported
@@ -178,13 +226,30 @@ def _valid_file_arguments(arguments: ToolArguments) -> bool:
     )
 
 
+def _valid_token(token: object) -> TypeGuard[str]:
+    return isinstance(token, str) and _TOKEN.fullmatch(token) is not None
+
+
 def _read_token() -> str:
     token = os.getenv("GITHUB_PERSONAL_ACCESS_TOKEN", "")
-    if not _TOKEN.fullmatch(token):
+    if not _valid_token(token):
         raise MCPSetupError("Set GITHUB_PERSONAL_ACCESS_TOKEN to a valid GitHub PAT.")
     if os.getenv("GITHUB_MCP_URL", GITHUB_MCP_ENDPOINT) != GITHUB_MCP_ENDPOINT:
         raise MCPSetupError("GITHUB_MCP_URL must match the official GitHub MCP endpoint.")
     return token
+
+
+def _authentication_token(authentication: object) -> str:
+    if isinstance(authentication, EnvironmentGitHubAuth):
+        return _read_token()
+    if isinstance(authentication, ExplicitGitHubAuth):
+        # Validate the wrapper at the runtime boundary for untyped callers.
+        credential = cast(object, authentication.credential)
+        if isinstance(credential, CredentialPlaintext):
+            token = credential.reveal()
+            if _valid_token(token):
+                return token
+    raise MCPSetupError("Supply a valid explicit GitHub credential.")
 
 
 def _without_file_routing_hints(tool: MCPTool) -> MCPTool:
@@ -205,11 +270,42 @@ def _without_file_routing_hints(tool: MCPTool) -> MCPTool:
     return tool.model_copy(update={"input_schema": {**tool.input_schema, "properties": cleaned}})
 
 
+def connect_github_tools(
+    registry: ToolRegistry,
+    repository: GitHubRepository,
+    *,
+    authentication: GitHubAuthentication = ENVIRONMENT_GITHUB_AUTH,
+) -> AbstractAsyncContextManager[None]:
+    return _connect_github_tools(registry, repository, authentication=authentication, probe=False)
+
+
+def probe_github_tools(
+    registry: ToolRegistry,
+    repository: GitHubRepository,
+    credential: CredentialPlaintext,
+    *,
+    on_initialized: Callable[[], None] | None = None,
+) -> AbstractAsyncContextManager[None]:
+    return _connect_github_tools(
+        registry,
+        repository,
+        authentication=ExplicitGitHubAuth(credential),
+        probe=True,
+        on_initialized=on_initialized,
+    )
+
+
 @asynccontextmanager
-async def connect_github_tools(
-    registry: ToolRegistry, repository: GitHubRepository
+async def _connect_github_tools(
+    registry: ToolRegistry,
+    repository: GitHubRepository,
+    *,
+    authentication: GitHubAuthentication,
+    probe: bool,
+    on_initialized: Callable[[], None] | None = None,
 ) -> AsyncGenerator[None]:
-    token = _read_token()
+    token: str | None = _authentication_token(authentication)
+    del authentication
     headers = {
         "Authorization": f"Bearer {token}",
         "X-MCP-Toolsets": "repos",
@@ -220,7 +316,8 @@ async def connect_github_tools(
         selected = [tool for tool in catalog if tool.name in _ALLOWED_TOOLS]
         if frozenset(tool.name for tool in selected) != _ALLOWED_TOOLS:
             raise MCPSetupError("GitHub MCP did not advertise both authorized repository tools.")
-        if any(token in tool.model_dump_json() for tool in selected):
+        active_token = token
+        if active_token is None or any(active_token in tool.model_dump_json() for tool in selected):
             raise MCPSetupError("GitHub MCP tool metadata contained sensitive data.")
         return [_without_file_routing_hints(tool) for tool in selected]
 
@@ -236,15 +333,28 @@ async def connect_github_tools(
 
         return execute
 
-    async with connect_http(GITHUB_MCP_ENDPOINT, headers) as session:
-        with sanitize_discovery_errors():
-            await register_mcp_tools(
-                registry,
-                "github",
-                session,
-                select_tools=select_tools,
-                wrap_handler=wrap_handler,
-                normalize_content=lambda name, reply: _normalize_github_content(name, reply, token),
-                purpose=ToolPurpose.REPOSITORY_EVIDENCE,
-            )
-        yield
+    try:
+        transport = (
+            connect_http(GITHUB_MCP_ENDPOINT, headers, close_timeout=2.0)
+            if probe
+            else connect_http(GITHUB_MCP_ENDPOINT, headers)
+        )
+        async with transport as session:
+            if on_initialized is not None:
+                on_initialized()
+            with sanitize_discovery_errors():
+                await register_mcp_tools(
+                    registry,
+                    "github",
+                    session,
+                    select_tools=select_tools,
+                    wrap_handler=wrap_handler,
+                    normalize_content=lambda name, reply: _normalize_github_content(
+                        name, reply, token, probe=probe
+                    ),
+                    purpose=ToolPurpose.REPOSITORY_EVIDENCE,
+                )
+            yield
+    finally:
+        headers.clear()
+        token = None

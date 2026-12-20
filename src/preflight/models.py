@@ -1,3 +1,4 @@
+from enum import StrEnum
 from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -62,3 +63,15 @@ class AnalysisResult(BaseModel):
     investigation_iterations: int
     repository_evidence_status: RepositoryEvidenceStatus
     analysis: RequirementAnalysis
+
+
+class AnalysisFailure(StrEnum):
+    UNAVAILABLE = "unavailable"
+    RATE_LIMIT = "rate_limit"
+    QUOTA = "quota"
+    TIMEOUT = "timeout"
+    AUTHENTICATION = "authentication"
+    INVALID_REQUEST = "invalid_request"
+    ANALYSIS_TIMEOUT = "analysis_timeout"
+    INFERENCE_BUDGET = "inference_budget"
+    ANALYSIS_BUSY = "analysis_busy"

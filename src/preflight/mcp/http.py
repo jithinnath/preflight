@@ -22,6 +22,8 @@ from pydantic import BaseModel
 from preflight.mcp import MCPSetupError, connection
 from preflight.mcp.tools import MCPSession
 
+_detached_workers: set[asyncio.Task[bool]] = set()
+
 
 class _SanitizedReadStream:
     """Remove server error details before the SDK dispatcher records its span."""
@@ -89,7 +91,9 @@ class _HTTPSession:
 
 
 @asynccontextmanager
-async def connect_http(url: str, headers: dict[str, str]) -> AsyncGenerator[MCPSession]:
+async def connect_http(
+    url: str, headers: dict[str, str], *, close_timeout: float | None = None
+) -> AsyncGenerator[MCPSession]:
     session_id: str | None = None
     protocol_version: str | None = None
     initial_response_seen = False
@@ -174,31 +178,48 @@ async def connect_http(url: str, headers: dict[str, str]) -> AsyncGenerator[MCPS
             if not ready.done():
                 transport.cancel()
             stop.set()
-            await _close_connection(transport, terminate, client)
+            # The caller owns this header dict. The HTTP client has its own copy.
+            headers.pop("Authorization", None)
+            await _close_connection(
+                transport, terminate, client, primary=sys.exception(), timeout=close_timeout
+            )
 
 
 async def _close_connection(
     transport: asyncio.Task[bool],
     terminate: Callable[[], Awaitable[bool]],
     client: AsyncClient,
+    *,
+    primary: BaseException | None,
+    timeout: float | None,
 ) -> None:
     termination: asyncio.Task[bool] | None = None
-    termination_interrupted = False
+    cancellation: asyncio.CancelledError | None = (
+        primary if isinstance(primary, asyncio.CancelledError) else None
+    )
 
     async def close_client() -> bool:
+        # An uncooperative SDK worker may still hold this client after the deadline.
+        client.headers.pop("Authorization", None)
         await client.aclose()
         return True
 
+    async def terminate_if_active() -> bool:
+        # The caller can be cancelled between task creation and its first instruction.
+        return cancellation is not None or await terminate()
+
     async def cleanup() -> None:
         nonlocal termination
-        deadline = asyncio.get_running_loop().time() + connection.CLOSE_TIMEOUT_SECONDS
+        budget = connection.CLOSE_TIMEOUT_SECONDS if timeout is None else timeout
+        deadline = asyncio.get_running_loop().time() + budget
         try:
             if not await _finish_stage(transport, deadline, remaining_stages=3):
                 print("Warning: Could not shut down the MCP SDK transport.", file=sys.stderr)
-            termination = asyncio.create_task(_run_isolated(terminate))
-            terminated = await _finish_stage(termination, deadline, remaining_stages=2)
-            if not terminated and not (termination_interrupted and termination.cancelled()):
-                print("Warning: Could not terminate the GitHub MCP session.", file=sys.stderr)
+            if cancellation is None:
+                termination = asyncio.create_task(_run_isolated(terminate_if_active))
+                terminated = await _finish_stage(termination, deadline, remaining_stages=2)
+                if not terminated and not (cancellation is not None and termination.cancelled()):
+                    print("Warning: Could not terminate the GitHub MCP session.", file=sys.stderr)
         finally:
             closing = asyncio.create_task(_run_isolated(close_client))
             if not await _finish_stage(closing, deadline, remaining_stages=1):
@@ -207,7 +228,6 @@ async def _close_connection(
     # Shield local cleanup from caller cancellation. Interrupt an active DELETE
     # so cancellation can progress to client closure without waiting for the server.
     cleanup_task = asyncio.create_task(cleanup())
-    cancellation: asyncio.CancelledError | None = None
     while not cleanup_task.done():
         try:
             await asyncio.shield(cleanup_task)
@@ -216,11 +236,10 @@ async def _close_connection(
                 raise
             if cancellation is None:
                 cancellation = error
-            if termination is not None and not termination.done():
-                termination_interrupted = True
-                termination.cancel()
+                if termination is not None and not termination.done():
+                    termination.cancel()
     cleanup_task.result()
-    if cancellation is not None:
+    if cancellation is not None and primary is None:
         raise cancellation
 
 
@@ -257,4 +276,14 @@ async def _finish_stage(
     done, _ = await asyncio.wait({task}, timeout=max(0.0, stage_deadline - loop.time()))
     if done and not task.cancelled():
         task.result()
+    elif not done:
+        # Keep ownership until the dependency returns and consume its eventual outcome.
+        _detached_workers.add(task)
+        task.add_done_callback(_release_worker)
     return False
+
+
+def _release_worker(task: asyncio.Task[bool]) -> None:
+    _detached_workers.discard(task)
+    if not task.cancelled():
+        task.exception()

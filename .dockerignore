@@ -1,0 +1,27 @@
+**
+!Dockerfile
+!README.md
+!pyproject.toml
+!uv.lock
+!alembic.ini
+# List package paths explicitly so Podman can traverse their parent directories.
+!src/preflight/*.py
+!src/preflight/a2a/*.py
+!src/preflight/agent/*.py
+!src/preflight/mcp/*.py
+!src/preflight/persistence/*.py
+!src/preflight/repository_config/*.py
+!src/preflight/tools/*.py
+!src/preflight/workflow/*.py
+!migrations/env.py
+!migrations/versions/*.py
+!infrastructure/preflight-api/start.sh
+!infrastructure/litellm/Dockerfile
+!infrastructure/litellm/config.yaml
+!infrastructure/litellm/serve.py
+**/.git
+**/__pycache__
+**/.venv
+**/.env*
+**/.aws
+**/node_modules

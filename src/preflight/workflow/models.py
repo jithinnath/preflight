@@ -3,8 +3,12 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from uuid import UUID, uuid4
 
+from pydantic import BaseModel, ConfigDict, field_validator
+
 from preflight.agent.models import AgentStatus
-from preflight.models import AnalysisResult, ClarificationQuestion, Requirement
+from preflight.jira_identity import is_jira_id
+from preflight.models import AnalysisFailure, AnalysisResult, ClarificationQuestion, Requirement
+from preflight.repository_config.models import RepositoryBinding
 from preflight.workflow.policy import ClarificationDecision, ClarificationPolicy
 
 
@@ -69,6 +73,8 @@ class ResumeAnalysis:
 class AnalysisFailed:
     """End the workflow when the analysis run fails."""
 
+    category: AnalysisFailure | None = None
+
 
 @dataclass(frozen=True)
 class AnalysisInterrupted:
@@ -91,6 +97,22 @@ type WorkflowEvent = (
 )
 
 
+class ManagedRepositoryContext(BaseModel):
+    """Jira issue and repository identity fixed at workflow creation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    jira_issue_id: str
+    repository: RepositoryBinding
+
+    @field_validator("jira_issue_id", mode="before")
+    @classmethod
+    def validate_issue_id(cls, value: object) -> str:
+        if not is_jira_id(value):
+            raise ValueError("Invalid Jira issue ID.")
+        return value
+
+
 @dataclass(frozen=True)
 class Workflow:
     id: UUID
@@ -102,13 +124,31 @@ class Workflow:
     rounds: tuple[ClarificationRound, ...] = ()
     final_result: AnalysisResult | None = None
     round_limit_reached: bool = False
+    managed_context: ManagedRepositoryContext | None = None
+    failure_category: AnalysisFailure | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            self.managed_context is not None
+            and self.managed_context.repository.owner_id != self.owner_id
+        ):
+            raise ValueError("The managed repository owner must match the workflow owner.")
 
     @classmethod
-    def create(cls, owner_id: str, description: str, *, policy: ClarificationPolicy) -> "Workflow":
+    def create(
+        cls,
+        owner_id: str,
+        description: str,
+        *,
+        policy: ClarificationPolicy,
+        managed_context: ManagedRepositoryContext | None = None,
+    ) -> "Workflow":
         if not owner_id.strip():
             raise ValueError("Workflow owner ID cannot be blank.")
         requirement = Requirement(description=description)
-        return cls(uuid4(), owner_id, requirement.description, policy)
+        return cls(
+            uuid4(), owner_id, requirement.description, policy, managed_context=managed_context
+        )
 
     def apply(self, event: WorkflowEvent) -> "Workflow":
         match self.state, event:
@@ -116,8 +156,8 @@ class Workflow:
                 updated = replace(self, state=WorkflowState.RUNNING)
             case WorkflowState.RUNNING, AnalysisFinished(result=result):
                 updated = self._finish_analysis(result)
-            case WorkflowState.RUNNING, AnalysisFailed():
-                updated = replace(self, state=WorkflowState.FAILED)
+            case WorkflowState.RUNNING, AnalysisFailed(category=category):
+                updated = replace(self, state=WorkflowState.FAILED, failure_category=category)
             case WorkflowState.READY | WorkflowState.RUNNING, AnalysisInterrupted():
                 updated = replace(self, state=WorkflowState.FAILED)
             case WorkflowState.RUNNING | WorkflowState.AWAITING_ANSWERS, AnalysisCancelled():

@@ -1,4 +1,12 @@
 modules:
+  jira:projectSettingsPage:
+    - key: preflight-repository-settings
+      title: PreFlight repository
+      resource: repository-settings
+      render: native
+      resolver:
+        endpoint: preflight-settings-endpoint
+
   rovo:agentConnector:
     - key: preflight-agent
       name: PreFlight
@@ -21,20 +29,42 @@ modules:
             pushNotifications: false
 
   endpoint:
+    - key: preflight-settings-endpoint
+      remote: preflight-backend
+      auth:
+        appUserToken:
+          enabled: true
+
     - key: preflight-a2a-endpoint
       remote: preflight-backend
       route:
         path: /
+      auth:
+        appUserToken:
+          enabled: true
 
 remotes:
   - key: preflight-backend
-    baseUrl: https://elope-giver-hummus.ngrok-free.dev
+    baseUrl: ${PREFLIGHT_REMOTE_BASE_URL}
     operations:
       - compute
+      - storage
+    storage:
+      inScopeEUD: true
+
+resources:
+  - key: repository-settings
+    path: src/settings/index.jsx
+
+environment:
+  variables:
+    - PREFLIGHT_REMOTE_BASE_URL
 
 permissions:
   scopes:
     - read:jira-work
+    - read:jira-user
+    - read:app-user-token
 
 app:
   runtime:

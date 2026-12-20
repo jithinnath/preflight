@@ -1,9 +1,15 @@
+import asyncio
+import logging
 import os
-from collections.abc import Sequence
+import re
+from collections.abc import Callable, Sequence
+from decimal import Decimal
+from email.utils import parsedate_to_datetime
+from time import monotonic, time
 from typing import Literal, TypedDict, TypeGuard, Unpack
 from urllib.parse import urlsplit
 
-from openai import APIError, AsyncOpenAI
+from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, AsyncOpenAI
 from openai.types.chat import (
     ChatCompletionFunctionToolParam,
     ChatCompletionMessage,
@@ -12,9 +18,96 @@ from openai.types.chat import (
 from openai.types.shared_params import ResponseFormatJSONSchema
 from pydantic import BaseModel, ValidationError
 
+from preflight.diagnostics import elapsed_ms, event
+from preflight.models import AnalysisFailure
+from preflight.usage import (
+    MIN_COMPLETION_TOKENS,
+    BudgetRejection,
+    InferenceBudget,
+    ModelPricing,
+    Reservation,
+    estimate_prompt,
+)
+
+type InferencePhase = Literal["investigation", "finalization"]
+
+_MAX_RETRY_AFTER_SECONDS = 5
+_QUOTA_CODES = ("insufficient_quota", "billing_hard_limit_reached", "budget_exceeded")
+_TRANSIENT_RATE_CODES = ("rate_limit_exceeded", "rate_limit_error", "too_many_requests")
+
 
 class LLMError(Exception):
     """A configuration or response error safe to display to the user."""
+
+
+class LLMRequestError(LLMError):
+    def __init__(self, category: AnalysisFailure) -> None:
+        self.category = category
+        super().__init__(f"LLM request failed ({category.value}).")
+
+
+class _TruncatedResponse(LLMError):
+    pass
+
+
+def llm_limit(name: str, default: int, minimum: int, maximum: int) -> int:
+    setting = os.getenv(name)
+    if setting is None:
+        return default
+    if re.fullmatch(r"[0-9]{1,8}", setting) and minimum <= (value := int(setting)) <= maximum:
+        return value
+    raise LLMError(f"{name} must be an integer between {minimum} and {maximum}.")
+
+
+def _usd(name: str, default: str, maximum: int) -> Decimal:
+    setting = os.getenv(name, default)
+    if re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,6})?", setting) and (
+        0 < (value := Decimal(setting)) <= maximum
+    ):
+        return value
+    raise LLMError(f"{name} must be between 0.000001 and {maximum} USD.")
+
+
+def _retry_after(value: str | None) -> float | None:
+    if value is None:
+        return None
+    value = value.strip()
+    if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
+        return float(value)
+    try:
+        retry_at = parsedate_to_datetime(value)
+        if retry_at.tzinfo is None:
+            return None
+        return max(0.0, retry_at.timestamp() - time())
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _classify(exc: APIError | ValueError | TimeoutError) -> tuple[AnalysisFailure, float | None]:
+    """Return a safe category and a delay only when an alternate is appropriate."""
+    if isinstance(exc, APITimeoutError | TimeoutError):
+        return AnalysisFailure.TIMEOUT, 0
+    if isinstance(exc, APIConnectionError):
+        return AnalysisFailure.UNAVAILABLE, 0
+    if isinstance(exc, APIStatusError):
+        status = exc.status_code
+        delay = _retry_after(exc.response.headers.get("retry-after"))
+        if status in (401, 403):
+            return AnalysisFailure.AUTHENTICATION, None
+        if status == 402:
+            return AnalysisFailure.QUOTA, None
+        if status == 429:
+            if exc.code in _QUOTA_CODES or exc.type in _QUOTA_CODES:
+                return AnalysisFailure.QUOTA, None
+            transient = exc.code in _TRANSIENT_RATE_CODES or exc.type in _TRANSIENT_RATE_CODES
+            if transient or delay is not None:
+                return AnalysisFailure.RATE_LIMIT, delay or 0
+            return AnalysisFailure.RATE_LIMIT, None
+        if status in (408, 504):
+            return AnalysisFailure.TIMEOUT, delay or 0
+        if status in (500, 502, 503):
+            return AnalysisFailure.UNAVAILABLE, delay or 0
+    return AnalysisFailure.INVALID_REQUEST, None
 
 
 class CompletionOptions(TypedDict, total=False):
@@ -59,22 +152,190 @@ class LLMClient:
         api_key = settings["LITELLM_MASTER_KEY"]
         if not api_key.isascii() or not api_key.isprintable():
             raise LLMError("LITELLM_MASTER_KEY contains invalid characters.")
-        self.client = AsyncOpenAI(base_url=base_url, api_key=api_key)
         self.model = settings["LLM_MODEL"]
+        self.fallback_model = os.getenv("LLM_FALLBACK_MODEL", "").strip()
+        if self.fallback_model == self.model:
+            raise LLMError("LLM_FALLBACK_MODEL must be a distinct LiteLLM model alias.")
+        self._timeout = llm_limit("LLM_REQUEST_TIMEOUT_SECONDS", 30, 1, 120)
+        self._max_fallbacks = llm_limit("LLM_MAX_FALLBACK_ATTEMPTS", 4, 0, 16)
+        self._max_tokens = llm_limit("LLM_MAX_OUTPUT_TOKENS", 4096, MIN_COMPLETION_TOKENS, 32768)
+        self._budget = InferenceBudget(
+            llm_limit("LLM_MAX_ANALYSIS_INPUT_TOKENS", 500_000, 1, 10_000_000),
+            llm_limit(
+                "LLM_MAX_ANALYSIS_COMPLETION_TOKENS", 65_536, MIN_COMPLETION_TOKENS, 2_097_152
+            ),
+            _usd("LLM_MAX_ANALYSIS_COST_USD", "0.25", 100),
+        )
+        self._primary_pricing = ModelPricing(
+            _usd("LLM_PRIMARY_INPUT_USD_PER_MTOK", "0.50", 1000),
+            _usd("LLM_PRIMARY_OUTPUT_USD_PER_MTOK", "2.00", 1000),
+        )
+        self._fallback_pricing = ModelPricing(
+            _usd("LLM_FALLBACK_INPUT_USD_PER_MTOK", "0.10", 1000),
+            _usd("LLM_FALLBACK_OUTPUT_USD_PER_MTOK", "0.80", 1000),
+        )
+        self.client = AsyncOpenAI(
+            base_url=base_url, api_key=api_key, max_retries=0, timeout=float(self._timeout)
+        )
 
     async def aclose(self) -> None:
         await self.client.close()
 
-    async def _choice(
-        self, messages: Sequence[ChatCompletionMessageParam], **options: Unpack[CompletionOptions]
-    ) -> tuple[Literal["stop", "tool_calls"], ChatCompletionMessage]:
-        try:
-            response = await self.client.chat.completions.create(
-                model=self.model, messages=messages, **options
-            )
-        except (APIError, ValueError):
-            raise LLMError("The LLM provider request failed.") from None
+    @staticmethod
+    def _budget_error(
+        rejection: BudgetRejection,
+        phase: InferencePhase,
+        operation: str,
+        *,
+        fallback: bool = False,
+    ) -> LLMRequestError:
+        event(
+            "llm.budget_exhausted",
+            level=logging.WARNING,
+            phase=phase,
+            operation=operation,
+            fallback=fallback,
+            **rejection.fields(),
+        )
+        return LLMRequestError(AnalysisFailure.INFERENCE_BUDGET)
 
+    @staticmethod
+    def _structured_options(output_schema: type[BaseModel]) -> CompletionOptions:
+        return {
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": output_schema.__name__,
+                    "schema": output_schema.model_json_schema(),
+                    "strict": True,
+                },
+            },
+        }
+
+    def finalization_reservation(
+        self, messages: Sequence[ChatCompletionMessageParam], output_schema: type[BaseModel]
+    ) -> Reservation:
+        plan = self._budget.plan(
+            estimate_prompt(messages, self._structured_options(output_schema)),
+            self._primary_pricing,
+            self._max_tokens,
+        )
+        if isinstance(plan, BudgetRejection):
+            raise self._budget_error(plan, "finalization", "projection")
+        return plan
+
+    async def _request[Output](
+        self,
+        messages: Sequence[ChatCompletionMessageParam],
+        parse: Callable[[object], Output],
+        *,
+        phase: InferencePhase,
+        protect: Reservation | None = None,
+        **options: Unpack[CompletionOptions],
+    ) -> Output:
+        primary_failure = None
+        prompt = estimate_prompt(messages, options)
+        delay_before_attempt = 0.0
+        for attempt, model in enumerate((self.model, self.fallback_model), start=1):
+            fallback = attempt == 2
+            plan = self._budget.plan(
+                prompt,
+                self._fallback_pricing if fallback else self._primary_pricing,
+                self._max_tokens,
+                protect=protect,
+            )
+            if isinstance(plan, BudgetRejection):
+                raise self._budget_error(plan, phase, "dispatch", fallback=fallback)
+            if fallback:
+                await asyncio.sleep(delay_before_attempt)
+                # Other callers can consume the allowance while the alternate is waiting.
+                if (
+                    primary_failure is not None
+                    and self._budget.fallback_requests >= self._max_fallbacks
+                ):
+                    raise LLMRequestError(primary_failure)
+                plan = self._budget.plan(
+                    prompt, self._fallback_pricing, self._max_tokens, protect=protect
+                )
+                if isinstance(plan, BudgetRejection):
+                    raise self._budget_error(plan, phase, "dispatch", fallback=True)
+            reservation = plan
+            self._budget.reserve(reservation, fallback=fallback)
+
+            started = monotonic()
+            usage: object = None
+            category: str | None = "unexpected_failure"
+            try:
+                async with asyncio.timeout(self._timeout):
+                    response = await self.client.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        max_completion_tokens=reservation.completion,
+                        **options,
+                    )
+                usage = getattr(response, "usage", None)
+                result = parse(response)
+            except asyncio.CancelledError:
+                category = "cancelled"
+                raise
+            except (APIError, ValueError, TimeoutError) as exc:
+                failure, delay = _classify(exc)
+                category = failure.value
+                event(
+                    "llm.attempt_failed",
+                    level=logging.WARNING,
+                    category=failure.value,
+                    attempt=attempt,
+                    elapsed_ms=elapsed_ms(started),
+                )
+            except LLMError as exc:
+                category = "invalid_response"
+                if isinstance(exc, _TruncatedResponse) and reservation.output_limit:
+                    category = AnalysisFailure.INFERENCE_BUDGET.value
+                    budget_error = self._budget_error(
+                        reservation.output_limit, phase, "truncated", fallback=fallback
+                    )
+                    if primary_failure is None or protect is not None:
+                        raise budget_error from None
+                if primary_failure is None:
+                    raise
+                failure, delay = AnalysisFailure.INVALID_REQUEST, None
+                event(
+                    "llm.attempt_failed",
+                    level=logging.WARNING,
+                    category="invalid_response",
+                    attempt=attempt,
+                    elapsed_ms=elapsed_ms(started),
+                )
+            else:
+                category = None
+                if fallback:
+                    event("llm.fallback_response", attempt=attempt, elapsed_ms=elapsed_ms(started))
+                return result
+            finally:
+                self._budget.record(
+                    reservation,
+                    usage,
+                    model=model,
+                    fallback=fallback,
+                    latency_ms=elapsed_ms(started),
+                    failure=category,
+                )
+            if primary_failure is None:
+                primary_failure = failure
+            if (
+                attempt == 2
+                or not self.fallback_model
+                or self._budget.fallback_requests >= self._max_fallbacks
+                or delay is None
+                or delay > _MAX_RETRY_AFTER_SECONDS
+            ):
+                raise LLMRequestError(primary_failure)
+            delay_before_attempt = delay
+        raise AssertionError("Completion attempts must return or raise.")
+
+    @staticmethod
+    def _choice(response: object) -> tuple[Literal["stop", "tool_calls"], ChatCompletionMessage]:
         # The SDK can construct response objects without validating provider payloads.
         choices: object = getattr(response, "choices", None)
         if not _is_list(choices) or not choices:
@@ -83,7 +344,7 @@ class LLMClient:
         choice: object = choices[0]
         reason: object = getattr(choice, "finish_reason", None)
         if reason == "length":
-            raise LLMError("The model response was truncated.")
+            raise _TruncatedResponse("The model response was truncated.")
         if reason == "content_filter":
             raise LLMError("The model response was blocked by a content filter.")
 
@@ -104,17 +365,17 @@ class LLMClient:
     async def generate[Output: BaseModel](
         self, messages: Sequence[ChatCompletionMessageParam], output_schema: type[Output]
     ) -> Output:
-        reason, message = await self._choice(
+        return await self._request(
             messages,
-            response_format={
-                "type": "json_schema",
-                "json_schema": {
-                    "name": output_schema.__name__,
-                    "schema": output_schema.model_json_schema(),
-                    "strict": True,
-                },
-            },
+            lambda response: self._structured_response(response, output_schema),
+            phase="finalization",
+            **self._structured_options(output_schema),
         )
+
+    def _structured_response[Output: BaseModel](
+        self, response: object, output_schema: type[Output]
+    ) -> Output:
+        reason, message = self._choice(response)
         if reason != "stop" or message.tool_calls or message.function_call:
             raise LLMError("The model did not finish its structured response.")
         content: object = getattr(message, "content", None)
@@ -130,15 +391,26 @@ class LLMClient:
         self,
         messages: Sequence[ChatCompletionMessageParam],
         tools: Sequence[ChatCompletionFunctionToolParam] | None = None,
+        *,
+        finalization_reserve: Reservation | None = None,
     ) -> ChatCompletionMessage:
         options: CompletionOptions = {"tools": tools, "tool_choice": "auto"} if tools else {}
-        reason, message = await self._choice(messages, **options)
+        return await self._request(
+            messages,
+            lambda response: self._investigation_response(response, bool(tools)),
+            phase="investigation",
+            protect=finalization_reserve,
+            **options,
+        )
+
+    def _investigation_response(self, response: object, has_tools: bool) -> ChatCompletionMessage:
+        reason, message = self._choice(response)
         content: object = getattr(message, "content", None)
         if message.function_call or (content is not None and not isinstance(content, str)):
             raise LLMError("The model returned an invalid assistant message.")
 
         calls = message.tool_calls
-        if reason == "tool_calls" and tools and calls:
+        if reason == "tool_calls" and has_tools and calls:
             ids: set[str] = set()
             for call in calls:
                 function = getattr(call, "function", None)
