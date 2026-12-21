@@ -2,7 +2,7 @@
 
 **Turn an incomplete Jira work item into a repository-aware engineering plan.**
 
-PreFlight is a Jira Cloud agent built for Codegeist 2026. Assign it a work item and it investigates the connected GitHub repository, asks about decisions that block implementation, and returns a structured analysis in Jira. Version **0.9.2** is deployed for Codegeist evaluation.
+PreFlight is a Jira Cloud agent built for Codegeist 2026. Assign it a work item and it investigates the connected GitHub repository, asks about decisions that block implementation, and returns a structured analysis in Jira. Version **0.9.3** is deployed for Codegeist evaluation.
 
 ## The problem
 
@@ -15,7 +15,7 @@ Engineering teams often receive requirements that describe the desired outcome b
 3. **Clarify blocking decisions.** When the available evidence leaves a decision that materially affects implementation, PreFlight pauses and asks. Reply in the same agent session to continue with the original requirement and your answers.
 4. **Review the analysis.** A separate model request produces a schema-validated result. Jira displays the summary, assumptions, implementation steps, acceptance criteria, edge cases, and draft test scenarios in the agent session.
 
-## What's implemented in v0.9.2
+## What's implemented in v0.9.3
 
 - **Project-level onboarding.** Jira project administrators can test and save a GitHub connection, grant or withdraw consent, rotate the token, and disconnect the repository. PreFlight encrypts saved tokens and scopes connections to the Forge installation and Jira project.
 - **Multi-round clarification.** Up to two rounds of blocking questions can pause and resume the same task. If blockers remain at the limit, the provisional analysis lists them.
@@ -55,13 +55,16 @@ flowchart LR
 2. As a project administrator, open **Project settings → Apps → PreFlight repository**. Enter a non-sensitive demo repository and a fine-grained GitHub PAT scoped to that repository with read-only **Contents** and **Metadata** permissions. Select **Test connection**, accept the consent, and select **Save connection**.
 3. Create a work item, select **Agents → PreFlight**, and use its agent session to answer any clarification questions and review the final analysis.
 
-[Full judge setup, example work item, and troubleshooting](docs/judge-setup.md)
+[Full judge setup, example work items, and troubleshooting](docs/judge-setup.md)
 
 ## Engineering evidence
 
+| v0.9.3 validation | Observed result |
+| --- | --- |
+| Automated tests | 890 passed with 94.06% coverage |
+
 | v0.9.2 validation | Observed result |
 | --- | --- |
-| Automated tests | 885 passed with 94.06% coverage |
 | Quality and security checks | Ruff, Pyright, Bandit, and dependency audits passed |
 | Production Jira workflow | End-to-end clarification and completion validated |
 | Model requests in that workflow | 18 successful requests across two analysis rounds |

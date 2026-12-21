@@ -1,6 +1,6 @@
 # Set up PreFlight for Codegeist judging
 
-Use this guide to install the hosted PreFlight v0.9.2 Forge app, connect a demonstration repository, and complete a requirements analysis in Jira.
+Use this guide to install the Forge app for the hosted PreFlight v0.9.3 release, connect a demonstration repository, and complete a requirements analysis in Jira.
 
 ## 1. Confirm site access and permissions
 
@@ -49,7 +49,7 @@ Choose a small, non-sensitive GitHub repository you are authorized to use for th
 2. Open the work item and select **Agents → PreFlight**. If the picker offers **Browse Agents**, search for **PreFlight** there. Complete the assignment in Jira.
 3. Keep the work item open and check its **Agents** or **Agent sessions** area for PreFlight's updates. [Atlassian's work-item assignment instructions](https://support.atlassian.com/jira-software-cloud/docs/collaborate-on-work-items-with-ai-agents/#Assign-work-to-an-agent)
 
-### Example work item
+### Example work item — Inventory CSV export
 
 For an inventory demo, use a repository with a simple list view or endpoint and sample active and archived items.
 
@@ -57,6 +57,21 @@ For an inventory demo, use a repository with a simple list view or endpoint and 
 - **Description** — Users should be able to export inventory items as CSV. Inspect the current list behavior and propose an implementation plan, acceptance criteria, and test scenarios. Ask about any decisions that materially change the implementation.
 
 This leaves decisions such as archived items and active filters open. The questions depend on the selected repository and what PreFlight can infer from it.
+
+### Alternative work item — Resume builder JSON backup and restore
+
+Use a demo resume-builder repository with sample resume data and code that saves and loads it. Use fictional resumes for the evaluation.
+
+- **Summary** — Add JSON backup and restore to the resume builder.
+- **Description** — Users should be able to download their resume data as a JSON backup and restore it by uploading that file. Inspect the current data model and save flow. Propose an implementation plan, acceptance criteria, and test scenarios. Ask about decisions that materially affect the design.
+
+If PreFlight asks about backup contents, how to handle existing data, or invalid uploads, adapt these sample answers to the questions and IDs shown in your session.
+
+```text
+1: Back up the current resume, including all editable sections and the selected template. Include a format version in the JSON.
+2: Ask for confirmation before replacing the current resume. Canceling should leave the current resume intact.
+3: Reject malformed JSON and unsupported format versions. Show an error and keep the current resume intact.
+```
 
 ## 6. Answer clarifications in the same session
 
@@ -78,7 +93,9 @@ Return to the work item's PreFlight session and open the **Requirement analysis*
 
 ## Timing and troubleshooting
 
-Allow a few minutes for active processing, plus time to respond to any clarification. A successful production workflow took approximately **129.64 seconds of active processing over two analysis rounds**, excluding the time spent waiting for a human reply. That is one observation. The deployment's documented analysis deadline is **180 seconds per round**, and model availability, repository access, and Jira updates can affect when you see a result. [v0.9.2 engineering evidence](../README.md#engineering-evidence) · [Production runtime configuration](../notes/railway-deployment.md#2-set-runtime-variables-and-networking)
+The hosted v0.9.3 deployment has a **240-second analysis deadline per round**. Allow a few minutes for active processing, plus time to respond to any clarification. Model availability, repository access, and Jira updates can affect when you see a result. [v0.9.3 production configuration](../notes/railway-deployment.md#v093-configuration-hotfix)
+
+One successful v0.9.2 production workflow took approximately **129.64 seconds of active processing over two analysis rounds**, excluding the time spent waiting for a human reply. Runtime and cost vary with the requirement, repository, and provider conditions. [v0.9.2 engineering evidence](../README.md#engineering-evidence)
 
 | If you see this | What to check |
 | --- | --- |
