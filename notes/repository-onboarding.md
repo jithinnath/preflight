@@ -4,6 +4,8 @@ Use the installed PreFlight app in commercial Jira Cloud. A Jira site
 administrator can approve the app installation. A project administrator must
 configure each project and authorize repository analysis separately.
 
+For the hosted Codegeist evaluation, use the [judge setup guide](../docs/judge-setup.md).
+
 ## Create a GitHub credential
 
 1. In GitHub, open **Settings → Developer settings → Personal access tokens →
@@ -76,7 +78,7 @@ environment. Supply managed settings through the backend process environment.
 | `PREFLIGHT_CREDENTIAL_KEYS` | Required. JSON mapping key versions to base64-encoded 32-byte AES keys. Keep keys in the backend secret store. |
 | `PREFLIGHT_CREDENTIAL_ACTIVE_KEY_VERSION` | Required. Version used for new credentials. Retain the earlier keys while any encrypted records use them. |
 | `LLM_BASE_URL`, `LITELLM_MASTER_KEY` | Required for analysis. Configure the model proxy and provider separately from repository onboarding. |
-| `LLM_MODEL`, `LLM_FALLBACK_MODEL`, `LLM_MAX_OUTPUT_TOKENS` | Managed launch values are `preflight-default`, `preflight-fallback` and `8192`, respectively. See [model limits and fallback](../README.md#model-limits-and-fallback). |
+| `LLM_MODEL`, `LLM_FALLBACK_MODEL`, `LLM_MAX_OUTPUT_TOKENS` | Managed launch values are `preflight-default`, `preflight-fallback` and `8192`, respectively. See [model limits and fallback](../docs/developer-guide.md#model-limits-and-fallback). |
 | `OPENROUTER_API_KEY` | LiteLLM container only. PreFlight authenticates to LiteLLM with `LITELLM_MASTER_KEY`. |
 | `PREFLIGHT_REMOTE_BASE_URL` | Forge manifest variable set in the CLI process environment. Use the public HTTPS URL of the corresponding backend. |
 
@@ -270,7 +272,7 @@ OpenRouter may reject a request on balance, key limit or in-flight spend.
 
 The default worker permits 2 active rounds. Each can use up to 500000 input
 tokens, 65536 completion tokens and USD 0.25 in reported plus estimated cost.
-The [environment variable table](../README.md#model-limits-and-fallback)
+The [environment variable table](../docs/developer-guide.md#model-limits-and-fallback)
 lists the settings, pricing overrides and existing timeout and request-count
 limits. Review the rates against the OpenRouter endpoints actually used.
 PreFlight has no cross-process or tenant spending quota. Provider-side retries,
@@ -407,7 +409,7 @@ Expect HTTP 401 on both routes. Use Jira to verify authenticated traffic.
    prompt is still available and an interrupted run reports failure with
    guidance to submit a new task.
 5. Validate a configured alternate with the CLI smoke test in
-   [model limits and fallback](../README.md#model-limits-and-fallback).
+   [model limits and fallback](../docs/developer-guide.md#model-limits-and-fallback).
    In isolated development fault testing, return a synthetic 503 for model
    alias `preflight-default` at the gateway and let the approved alternate
    answer. Confirm successful Jira delivery and a single alternate for the

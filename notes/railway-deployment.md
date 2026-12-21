@@ -62,7 +62,7 @@ It defaults `LLM_FINALIZATION_TIMEOUT_SECONDS` to 60. Use 30 seconds for
 `LLM_ANALYSIS_TIMEOUT_SECONDS`. The gateway's 25-second deployment timeout
 applies to investigation. The API requests up to 55 seconds from LiteLLM for
 each finalization attempt, subject to the remaining round time.
-The [round budgets and finalization reservations](../README.md#model-limits-and-fallback)
+The [round budgets and finalization reservations](../docs/developer-guide.md#model-limits-and-fallback)
 apply, including the $0.25 round cost budget. Keep provider
 credentials in the gateway and enter GitHub credentials through Jira
 project settings. [Railway reference variables](https://docs.railway.com/variables)
