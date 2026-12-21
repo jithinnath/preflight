@@ -78,7 +78,7 @@ environment. Supply managed settings through the backend process environment.
 | `PREFLIGHT_CREDENTIAL_KEYS` | Required. JSON mapping key versions to base64-encoded 32-byte AES keys. Keep keys in the backend secret store. |
 | `PREFLIGHT_CREDENTIAL_ACTIVE_KEY_VERSION` | Required. Version used for new credentials. Retain the earlier keys while any encrypted records use them. |
 | `LLM_BASE_URL`, `LITELLM_MASTER_KEY` | Required for analysis. Configure the model proxy and provider separately from repository onboarding. |
-| `LLM_MODEL`, `LLM_FALLBACK_MODEL`, `LLM_MAX_OUTPUT_TOKENS` | Managed launch values are `preflight-default`, `preflight-fallback` and `8192`, respectively. See [model limits and fallback](../docs/developer-guide.md#model-limits-and-fallback). |
+| `LLM_MODEL`, `LLM_FALLBACK_MODEL`, `LLM_MAX_OUTPUT_TOKENS` | Managed launch uses `preflight-default`, `preflight-fallback` and an output token default of `8192`. The production launcher accepts an environment override for the token limit. See [model limits and fallback](../docs/developer-guide.md#model-limits-and-fallback). |
 | `OPENROUTER_API_KEY` | LiteLLM container only. PreFlight authenticates to LiteLLM with `LITELLM_MASTER_KEY`. |
 | `PREFLIGHT_REMOTE_BASE_URL` | Forge manifest variable set in the CLI process environment. Use the public HTTPS URL of the corresponding backend. |
 

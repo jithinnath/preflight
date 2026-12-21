@@ -183,7 +183,8 @@ def verify_timeouts():
                 messages,
                 client_timeout=35,
                 response_format=SCHEMA,
-                timeout=55,
+                max_completion_tokens=16_384,
+                timeout=85,
             )
             for alias in ALIASES
         ]
@@ -201,6 +202,7 @@ def verify_timeouts():
     structured = [payload for _, _, payload in received if "response_format" in payload]
     assert {payload["model"] for payload in structured} == set(ALIASES.values())
     for payload in structured:
+        assert payload.get("max_completion_tokens", payload.get("max_tokens")) == 16_384
         assert "timeout" not in payload
         assert payload["provider"] == {"require_parameters": True, "data_collection": "deny"}
 

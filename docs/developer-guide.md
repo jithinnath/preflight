@@ -686,7 +686,8 @@ Start with `--repository-mode managed --auth-mode forge --persistence postgres
 --output-profile jira --max-iterations 8`. Set `LLM_MAX_OUTPUT_TOKENS=8192`,
 `LLM_MODEL=preflight-default` and `LLM_FALLBACK_MODEL=preflight-fallback` in the
 process environment. The [Railway production launcher](../notes/railway-deployment.md)
-sets these values explicitly. The existing [round budgets and finalization
+sets the model aliases and defaults to 8192 output tokens when the variable is
+unset or empty. The existing [round budgets and finalization
 reservations](#model-limits-and-fallback) apply.
 
 Supply the Forge settings, `DATABASE_URL` and both credential key settings in the

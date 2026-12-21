@@ -9,12 +9,15 @@ from preflight.tools.repository import RepositoryTools
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(("round_seconds", "reserved_seconds"), [(180, 60), (80, 40)])
+@pytest.mark.parametrize(
+    ("round_seconds", "finalization_seconds", "reserved_seconds"),
+    [(180, 60, 60), (80, 60, 40), (240, 90, 90)],
+)
 async def test_round_reserves_one_finalization_window(
-    tmp_path, monkeypatch, round_seconds, reserved_seconds
+    tmp_path, monkeypatch, round_seconds, finalization_seconds, reserved_seconds
 ):
     monkeypatch.setenv("LLM_REQUEST_TIMEOUT_SECONDS", "30")
-    monkeypatch.setenv("LLM_FINALIZATION_TIMEOUT_SECONDS", "60")
+    monkeypatch.setenv("LLM_FINALIZATION_TIMEOUT_SECONDS", str(finalization_seconds))
     monkeypatch.setenv("LLM_ANALYSIS_TIMEOUT_SECONDS", str(round_seconds))
     result = object()
 

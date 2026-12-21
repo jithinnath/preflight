@@ -1103,12 +1103,16 @@ async def test_rejected_fallback_does_not_use_attempt_allowance(openai, monkeypa
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(("max_output", "finalization_timeout"), [(4096, 60), (16_384, 90)])
 async def test_investigation_fallback_cannot_spend_reserved_finalization_output(
-    openai, monkeypatch, tmp_path, caplog, analysis_payload
+    openai, monkeypatch, tmp_path, caplog, analysis_payload, max_output, finalization_timeout
 ):
     caplog.set_level("INFO", logger="preflight.diagnostics")
     monkeypatch.setenv("LLM_FALLBACK_MODEL", "alternate")
-    monkeypatch.setenv("LLM_MAX_ANALYSIS_COMPLETION_TOKENS", "8192")
+    monkeypatch.setenv("LLM_MAX_OUTPUT_TOKENS", str(max_output))
+    monkeypatch.setenv("LLM_MAX_ANALYSIS_COMPLETION_TOKENS", str(2 * max_output))
+    monkeypatch.setenv("LLM_FINALIZATION_TIMEOUT_SECONDS", str(finalization_timeout))
+    monkeypatch.setenv("LLM_ANALYSIS_TIMEOUT_SECONDS", "240")
     create = openai.return_value.chat.completions.create
     create.side_effect = [provider_error(503), completion(json.dumps(analysis_payload))]
 
@@ -1120,15 +1124,22 @@ async def test_investigation_fallback_cannot_spend_reserved_finalization_output(
     assert result.repository_evidence_status is RepositoryEvidenceStatus.UNAVAILABLE
     assert result.analysis.blocking_questions
     assert [call.kwargs["model"] for call in create.await_args_list] == ["test-model"] * 2
-    assert [call.kwargs["max_completion_tokens"] for call in create.await_args_list] == [4096] * 2
-    assert "response_format" in create.await_args.kwargs
+    assert [call.kwargs["max_completion_tokens"] for call in create.await_args_list] == [
+        max_output
+    ] * 2
+    investigation, finalization = (call.kwargs for call in create.await_args_list)
+    assert investigation["timeout"] == 30
+    assert investigation["extra_body"] is None
+    assert finalization["timeout"] == finalization_timeout
+    assert finalization["extra_body"] == {"timeout": finalization_timeout - 5}
+    assert "response_format" in finalization
     [rejection] = diagnostic_events(caplog, "llm.budget_exhausted")
     assert rejection["phase"] == "investigation"
     assert rejection["dimension"] == "completion_tokens"
     assert rejection["fallback"] is True
-    assert rejection["estimated"] == 4096
+    assert rejection["estimated"] == max_output
     assert rejection["outstanding_reservation"] == 0
-    assert rejection["finalization_reservation"] == 4096
+    assert rejection["finalization_reservation"] == max_output
     assert rejection["requested_reservation"] == 256
     assert usage_events(caplog)[-1]["fallback_requests"] == 0
 

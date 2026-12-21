@@ -2110,7 +2110,7 @@ wheels = [
 
 [[package]]
 name = "preflight"
-version = "0.9.2"
+version = "0.9.3"
 source = { editable = "." }
 dependencies = [
     { name = "a2a-sdk", extra = ["http-server"] },
